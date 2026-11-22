@@ -104,38 +104,76 @@ def check_and_install_python_packages() -> None:
         pass
 
 
-def check_and_build_cpp_engine() -> None:
+def check_rust_ocr_engine() -> bool:
     """
-    Kiểm tra xem C++ Shared Library (native_core.so / native_core.dll) đã tồn tại chưa.
-    Nếu chưa, tự động gọi script build để biên dịch nếu máy có compiler.
+    Kiểm tra Rust OCR Engine (orbit_ocr_engine) đã được cài đặt chưa.
+    Engine này được viết bằng Rust (image + tesseract) và có bindings Python qua pyo3.
+    Trả về True nếu đã sẵn sàng, False nếu chưa cài đặt.
     """
-    if sys.platform == "win32":
-        lib_name = "native_core.dll"
-    else:
-        lib_name = "native_core.so"
+    try:
+        import orbit_ocr_engine
+        print("[+] Rust OCR Engine (orbit_ocr_engine) đã sẵn sàng - OCR tốc độ cao đã kích hoạt.")
+        return True
+    except ImportError:
+        print("[i] Rust OCR Engine (orbit_ocr_engine) chưa cài đặt - Sử dụng Python PIL + Tesseract fallback.")
+        return False
+    except Exception as e:
+        print(f"[!] Lỗi khi kiểm tra Rust OCR Engine: {e}")
+        return False
 
-    failed_marker = os.path.join(CPP_CORE_DIR, ".build_failed")
-    if os.path.isfile(failed_marker):
-        return
 
-    lib_path = os.path.join(CPP_CORE_DIR, lib_name)
-    if not os.path.isfile(lib_path):
-        build_script = os.path.join(CPP_CORE_DIR, "build.py")
-        if os.path.isfile(build_script):
-            try:
-                # Import trực tiếp hàm build để chạy nội bộ siêu nhanh
-                sys.path.insert(0, CPP_CORE_DIR)
-                from build import build as run_cpp_build
-                run_cpp_build(strict=False)
-            except Exception as e:
-                print(f"[!] Không thể tự động build C++ core: {e}. Sử dụng Pure-Python Fallback.")
-                try:
-                    open(failed_marker, "w").close()
-                except Exception:
-                    pass
-            finally:
-                if CPP_CORE_DIR in sys.path:
-                    sys.path.remove(CPP_CORE_DIR)
+def build_rust_ocr_engine() -> bool:
+    """
+    Tự động build Rust OCR Engine từ source (nếu có Cargo + toolchain).
+    Chỉ chạy khi máy có Rust toolchain (cargo, rustc) và linker.
+    """
+    import subprocess
+    import shutil
+
+    if not shutil.which("cargo"):
+        print("[i] Cargo không tìm thấy - Bỏ qua build Rust OCR Engine.")
+        return False
+
+    rust_engine_dir = os.path.join(PROJECT_DIR, "..", "rust-ocr-engine")
+    if not os.path.isdir(rust_engine_dir):
+        print(f"[i] Thư mục Rust OCR Engine không tìm thấy tại: {rust_engine_dir}")
+        return False
+
+    try:
+        print("[*] Đang build Rust OCR Engine (orbit_ocr_engine)...")
+        result = subprocess.run(
+            ["cargo", "build", "--release", "--features", "python"],
+            cwd=rust_engine_dir,
+            capture_output=True,
+            text=True,
+            timeout=300,
+            creationflags=_SUBPROCESS_FLAGS,
+        )
+        if result.returncode == 0:
+            # Copy built library to Python site-packages or project directory
+            import glob
+            lib_files = glob.glob(os.path.join(rust_engine_dir, "target", "release", "*.dll")) + \
+                       glob.glob(os.path.join(rust_engine_dir, "target", "release", "*.so")) + \
+                       glob.glob(os.path.join(rust_engine_dir, "target", "release", "*.dylib"))
+            if lib_files:
+                target_dir = os.path.join(PROJECT_DIR, "Bot", "native")
+                os.makedirs(target_dir, exist_ok=True)
+                for lib_file in lib_files:
+                    shutil.copy2(lib_file, target_dir)
+                print("[+] Rust OCR Engine đã build thành công và copy binary.")
+                return True
+            else:
+                print("[!] Build thành công nhưng không tìm thấy binary output.")
+                return False
+        else:
+            print(f"[!] Build Rust OCR Engine thất bại: {result.stderr}")
+            return False
+    except subprocess.TimeoutExpired:
+        print("[!] Build Rust OCR Engine timeout (5 phút).")
+        return False
+    except Exception as e:
+        print(f"[!] Lỗi khi build Rust OCR Engine: {e}")
+        return False
 
 
 def check_nodejs_environment() -> None:
@@ -245,8 +283,7 @@ def check_and_apply_git_updates() -> bool:
                 stderr=subprocess.DEVNULL,
                 creationflags=_SUBPROCESS_FLAGS,
             ).strip()
-            or "0"
-        )
+        ) or "0"
         behind_count = int(
             subprocess.check_output(
                 [git_bin, "rev-list", "--count", "HEAD..origin/main"],
@@ -255,8 +292,7 @@ def check_and_apply_git_updates() -> bool:
                 stderr=subprocess.DEVNULL,
                 creationflags=_SUBPROCESS_FLAGS,
             ).strip()
-            or "0"
-        )
+        ) or "0"
 
         if behind_count > 0 and ahead_count == 0:
             print("=" * 70, flush=True)
@@ -304,5 +340,9 @@ def run_preflight_checks() -> None:
     # 4. Biên dịch C++ Native Engine nếu chưa có
     check_and_build_cpp_engine()
 
-    # 5. Kiểm tra Node.js
+    # 5. Build Rust OCR Engine nếu có toolchain
+    check_rust_ocr_engine()
+    build_rust_ocr_engine()
+
+    # 6. Kiểm tra Node.js
     check_nodejs_environment()

@@ -19,7 +19,7 @@ import os
 import re
 import sys
 from pathlib import Path
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import discord
 from discord import app_commands
@@ -29,35 +29,53 @@ from config.settings import settings
 from services.antivirus_scanner import AntivirusScanner
 from services.doc_service import DocumentAnalysisResult, DocumentService
 
-# Import DocInspector Engine
-try:
-    from DocInspector import (
-        DEFAULT_SUBMISSION_CHANNEL_ID,
-        DEFAULT_TARGET_CATEGORY_ID,
-        BotInspectorAdapter,
-        CategoryDirectoryManager,
-        ChannelComplianceValidator,
-        InspectionReport,
-        SubmissionRoutingResult,
-    )
-except ImportError:
+# ── Nạp muộn (Lazy Import) DocInspector Engine ────────────────────────────────
+# DocInspector kéo theo fitz (PyMuPDF) + python-docx + Pillow + pytesseract + numpy
+# (~45 MB RAM). Chỉ nạp engine khi thực sự có tài liệu cần thẩm định để bot khởi
+# động nhẹ và nhanh hơn — đặc biệt quan trọng trên VPS RAM thấp (512MB).
+_bot_inspector_adapter: Any = None
+_hybrid_classifier: Any = None
+_hybrid_classifier_loaded = False
+
+if TYPE_CHECKING:  # Chỉ phục vụ type-checker — không nạp engine lúc runtime
+    from DocInspector import InspectionReport, SubmissionRoutingResult
+
+
+def _ensure_doc_inspector_import_path() -> None:
+    """Fallback: thêm project root vào sys.path để import được package DocInspector."""
     _project_root = Path(__file__).resolve().parent.parent.parent
     if str(_project_root) not in sys.path:
         sys.path.insert(0, str(_project_root))
-    from DocInspector import (
-        DEFAULT_SUBMISSION_CHANNEL_ID,
-        DEFAULT_TARGET_CATEGORY_ID,
-        BotInspectorAdapter,
-        CategoryDirectoryManager,
-        ChannelComplianceValidator,
-        InspectionReport,
-        SubmissionRoutingResult,
-    )
 
-try:
-    from DocInspector.hybrid_classifier import HybridExamClassifier
-except ImportError:
-    HybridExamClassifier = None
+
+def get_bot_inspector_adapter():
+    """Trả về BotInspectorAdapter (nạp DocInspector engine trong lần gọi đầu tiên)."""
+    global _bot_inspector_adapter
+    if _bot_inspector_adapter is None:
+        try:
+            from DocInspector import BotInspectorAdapter
+        except ImportError:
+            _ensure_doc_inspector_import_path()
+            from DocInspector import BotInspectorAdapter
+        _bot_inspector_adapter = BotInspectorAdapter
+    return _bot_inspector_adapter
+
+
+def get_hybrid_exam_classifier():
+    """Trả về HybridExamClassifier, hoặc None nếu engine không khả dụng."""
+    global _hybrid_classifier, _hybrid_classifier_loaded
+    if not _hybrid_classifier_loaded:
+        try:
+            from DocInspector.hybrid_classifier import HybridExamClassifier
+        except ImportError:
+            try:
+                _ensure_doc_inspector_import_path()
+                from DocInspector.hybrid_classifier import HybridExamClassifier
+            except ImportError:
+                HybridExamClassifier = None
+        _hybrid_classifier = HybridExamClassifier
+        _hybrid_classifier_loaded = True
+    return _hybrid_classifier
 
 try:
     from cpp_core.bridge import fast_sha256
@@ -1391,9 +1409,10 @@ class DocumentIntakeCog(commands.Cog):
                     file_type = ext.replace(".", "").upper()
                     raw_text_extracted = ""
 
-                    # Phân loại bằng HybridExamClassifier
-                    if HybridExamClassifier:
-                        res = HybridExamClassifier.classify(data, file_name=att.filename)
+                    # Phân loại bằng HybridExamClassifier (nạp muộn khi cần)
+                    _classifier = get_hybrid_exam_classifier()
+                    if _classifier:
+                        res = _classifier.classify(data, file_name=att.filename)
                         subject_name = res.subject
                         if res.grade:
                             grade_str = f"Lớp {res.grade}"
@@ -1470,8 +1489,9 @@ class DocumentIntakeCog(commands.Cog):
                     subject_name = "GENERAL"
                     level_str = "Liên kết tài liệu"
                     q_count = 0
-                    if HybridExamClassifier:
-                        res = HybridExamClassifier.classify(message.content, file_name="online_link")
+                    _classifier = get_hybrid_exam_classifier()
+                    if _classifier:
+                        res = _classifier.classify(message.content, file_name="online_link")
                         subject_name = res.subject
                         if res.grade:
                             grade_str = f"Lớp {res.grade}"
@@ -1957,7 +1977,7 @@ class DocumentIntakeCog(commands.Cog):
 
         # Quét KỸ (deep=True): chấp nhận lâu hơn để chính xác tối đa
         report, routing = await asyncio.to_thread(
-            BotInspectorAdapter.inspect_and_route_submission,
+            get_bot_inspector_adapter().inspect_and_route_submission,
             file_path_or_bytes=file_path_or_bytes,
             category_channels=category_channel_names,
             category_id=category_id,
@@ -2107,7 +2127,7 @@ class DocumentIntakeCog(commands.Cog):
 
                     for target_data, file_name in targets_to_check:
                         rep = await asyncio.to_thread(
-                            BotInspectorAdapter.inspect_in_channel,
+                            get_bot_inspector_adapter().inspect_in_channel,
                             file_path_or_bytes=target_data,
                             channel_name=message.channel.name,
                             category_id=category_id,

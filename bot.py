@@ -350,6 +350,16 @@ class CompetitiveProgrammingBot(commands.Bot):
             except Exception as bridge_err:
                 logger.warning(f"Lỗi khởi chạy Bot API Bridge: {bridge_err}")
 
+        # ── Tối ưu GC: gom rác khởi động rồi "đóng băng" (freeze) các object tồn
+        # tại lâu dài để vòng quét GC định kỳ không phải duyệt lại chúng nữa.
+        # Giảm CPU nền đáng kể trên máy chủ yếu (VPS 0.35 core) khi bot chạy 24/7.
+        try:
+            gc.collect()
+            gc.freeze()
+            logger.info("🧊 [GC] Đã freeze các object khởi động — giảm chi phí quét rác định kỳ.")
+        except Exception as gc_err:
+            logger.debug(f"Không thể freeze GC: {gc_err}")
+
     async def _auto_setup_channels(self) -> None:
         """Tự động thiết lập và đăng bảng điều khiển giao diện tại các kênh cố định (tuần tự, tiết kiệm CPU)."""
         await self.wait_until_ready()

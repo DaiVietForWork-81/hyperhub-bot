@@ -4,7 +4,6 @@ A deterministic, rule-based 3-pass inspection engine for PDF and Word files.
 Zero AI required, zero API costs, sub-millisecond execution, 100% spoof-resistant.
 """
 
-from .core import DocumentInspector, inspect_document
 from .models import (
     CognitiveBreakdown,
     CognitiveLevel,
@@ -49,6 +48,32 @@ from .validator import DifficultyAssessor, RequirementValidator
 from .verification_engine import VerificationVerdictEvaluator
 
 __version__ = "2.1.0"
+
+# ── Nạp muộn (Lazy - PEP 562) cho engine lõi ─────────────────────────────────
+# `.core` kéo theo `.extractors` → fitz (PyMuPDF) + python-docx + Pillow +
+# pytesseract + numpy (~45 MB RAM). Chỉ nạp khi thực sự cần DocumentInspector/
+# inspect_document, để các import nhẹ (models, channel_manager...) không phải
+# trả giá RAM vô ích — quan trọng trên VPS RAM thấp (512MB).
+_LAZY_EXPORTS = {
+    "DocumentInspector": (".core", "DocumentInspector"),
+    "inspect_document": (".core", "inspect_document"),
+}
+
+
+def __getattr__(name: str):
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    import importlib
+
+    module = importlib.import_module(target[0], __name__)
+    value = getattr(module, target[1])
+    globals()[name] = value  # cache lại để lần sau truy cập đi thẳng
+    return value
+
+
+def __dir__():
+    return sorted(set(globals()) | set(_LAZY_EXPORTS))
 __all__ = [
     "DocumentInspector",
     "inspect_document",

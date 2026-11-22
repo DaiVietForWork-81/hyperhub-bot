@@ -26,6 +26,15 @@ try:
 except ImportError:
     pytesseract = None
 
+# Rust OCR Engine (orbit_ocr_engine) - Optional high-performance OCR
+try:
+    import orbit_ocr_engine
+    _RUST_OCR_AVAILABLE = True
+    log.info("Rust OCR Engine (orbit_ocr_engine) detected - High-performance OCR enabled.")
+except ImportError:
+    orbit_ocr_engine = None
+    _RUST_OCR_AVAILABLE = False
+
 try:
     from cpp_core.bridge import calculate_entropy as cpp_entropy, fast_detect_magic as cpp_detect_magic
 except ImportError:
@@ -168,7 +177,29 @@ class FastDocumentExtractor:
 
     @classmethod
     def perform_ocr(cls, img_data_or_path: bytes | Path | str) -> str:
-        """Thực hiện OCR tiếng Việt + tiếng Anh từ dữ liệu ảnh bằng Tesseract Engine."""
+        """Thực hiện OCR tiếng Việt + tiếng Anh từ dữ liệu ảnh.
+        Ưu tiên Rust OCR Engine (orbit_ocr_engine) cho tốc độ cao,
+        fallback về Python PIL + Tesseract nếu Rust không khả dụng.
+        """
+        # Thử Rust OCR Engine trước (tốc độ cao, ít CPU hơn)
+        if _RUST_OCR_AVAILABLE:
+            try:
+                rust_result = orbit_ocr_engine.ocr_image(
+                    img_data_or_path if isinstance(img_data_or_path, str) else None,
+                    languages="vie+eng",
+                    config={
+                        "upscale_factor": 2.0,
+                        "contrast_boost": 2.0,
+                        "denoise_sigma": 1.0,
+                        "sharpen_amount": 1.5,
+                    }
+                )
+                if rust_result.text:
+                    return rust_result.text
+            except Exception as rust_err:
+                log.debug("Rust OCR Engine failed, falling back to Python Tesseract: %s", rust_err)
+
+        # Fallback về Python PIL + Tesseract
         if not init_tesseract():
             return ""
 

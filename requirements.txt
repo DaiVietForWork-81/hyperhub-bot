@@ -31,3 +31,7 @@ fastembed>=0.3.0
 onnxruntime>=1.17.0
 # Server CÓ GPU: thay onnxruntime bằng onnxruntime-gpu (cùng version) + cài CUDA/cuDNN
 # tương thích, rồi đặt EMBEDDING_DEVICE=cuda (hoặc auto) trong .env
+
+# Rust OCR Engine (orbit-ocr-engine) - Optional, auto-detected
+# orbit-ocr-engine>=0.1.0  # Built from rust-ocr-engine source, provides high-performance OCR
+# pyo3>=0.22.0  # Required for Python bindings
