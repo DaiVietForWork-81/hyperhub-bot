@@ -34,6 +34,9 @@ cpp_core/*.lib
 bin/
 node_modules/
 
+# Rust build artifacts
+rust/target/
+
 # Runtime Data, Logs, Databases & Backups
 logs/
 data/
