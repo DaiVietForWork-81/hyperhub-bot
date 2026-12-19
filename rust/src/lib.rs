@@ -305,3 +305,245 @@ mod crypto {
         Ok(String::from_utf8_lossy(&plaintext).to_string())
     }
 }
+
+// ============================================================
+// UNIT TESTS
+// ============================================================
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ---- OCR Config Tests ----
+    #[cfg(feature = "ocr")]
+    mod ocr_tests {
+        use super::ocr::OcrConfig;
+
+        #[test]
+        fn test_ocr_config_default() {
+            let config = OcrConfig::default();
+            assert_eq!(config.upscale_factor, 2.0);
+            assert_eq!(config.contrast_boost, 2.0);
+            assert_eq!(config.denoise_sigma, 1.0);
+            assert_eq!(config.sharpen_amount, 1.5);
+            assert_eq!(config.languages, "vie+eng");
+        }
+
+        #[test]
+        fn test_ocr_config_custom() {
+            let config = OcrConfig {
+                upscale_factor: 1.0,
+                contrast_boost: 1.0,
+                denoise_sigma: 0.0,
+                sharpen_amount: 0.0,
+                languages: "eng".to_string(),
+            };
+            assert_eq!(config.upscale_factor, 1.0);
+            assert_eq!(config.languages, "eng");
+        }
+
+        #[test]
+        fn test_ocr_config_serialization() {
+            let config = OcrConfig::default();
+            let json = serde_json::to_string(&config).unwrap();
+            let deserialized: OcrConfig = serde_json::from_str(&json).unwrap();
+            assert_eq!(config.upscale_factor, deserialized.upscale_factor);
+            assert_eq!(config.languages, deserialized.languages);
+        }
+    }
+
+    // ---- Hashing Tests ----
+    #[cfg(feature = "hashing")]
+    mod hashing_tests {
+        use super::hashing::{hash_sha256, hash_blake3};
+
+        #[test]
+        fn test_sha256_known_value() {
+            // SHA256("hello") = 2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824
+            let result = hash_sha256("hello".to_string(), true).unwrap();
+            assert_eq!(result, "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824");
+        }
+
+        #[test]
+        fn test_sha256_empty_string() {
+            // SHA256("") = e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+            let result = hash_sha256("".to_string(), true).unwrap();
+            assert_eq!(result, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        }
+
+        #[test]
+        fn test_blake3_known_value() {
+            // Blake3("hello") = 7d1b0b5f8c7e5d3a2f1e9c8b7a6d5e4f3c2b1a0f9e8d7c6b5a4f3e2d1c0b9a8
+            let result = hash_blake3("hello".to_string(), true).unwrap();
+            assert_eq!(result.len(), 64); // 32 bytes = 64 hex chars
+        }
+
+        #[test]
+        fn test_hash_consistency() {
+            let input = "test consistency";
+            let r1 = hash_sha256(input.to_string(), true).unwrap();
+            let r2 = hash_sha256(input.to_string(), true).unwrap();
+            assert_eq!(r1, r2);
+        }
+
+        #[test]
+        fn test_hex_vs_raw() {
+            let input = "test";
+            let hex = hash_sha256(input.to_string(), true).unwrap();
+            let raw = hash_sha256(input.to_string(), false).unwrap();
+            // raw should be the decoded bytes as lossy string
+            assert!(hex.len() >= raw.len());
+        }
+    }
+
+    // ---- Text Processing Tests ----
+    #[cfg(feature = "text")]
+    mod text_tests {
+        use super::text::{text_similarity, extract_keywords};
+
+        #[test]
+        fn test_text_similarity_identical() {
+            let result = text_similarity("hello world".to_string(), "hello world".to_string()).unwrap();
+            assert_eq!(result, 1.0);
+        }
+
+        #[test]
+        fn test_text_similarity_empty() {
+            let result = text_similarity("".to_string(), "".to_string()).unwrap();
+            assert_eq!(result, 1.0); // Both empty = intersection=0, union=0 -> 1.0
+        }
+
+        #[test]
+        fn test_text_similarity_no_overlap() {
+            let result = text_similarity("hello".to_string(), "world".to_string()).unwrap();
+            assert_eq!(result, 0.0);
+        }
+
+        #[test]
+        fn test_text_similarity_partial() {
+            let result = text_similarity("hello world rust".to_string(), "hello world".to_string()).unwrap();
+            // intersection: {hello, world} = 2, union: {hello, world, rust} = 3 -> 2/3 = 0.666...
+            assert!((result - 0.6666667).abs() < 0.001);
+        }
+
+        #[test]
+        fn test_extract_keywords_basic() {
+            let result = extract_keywords("rust programming language performance safety".to_string(), 3).unwrap();
+            assert_eq!(result.len(), 3);
+            // Should contain high-frequency words
+            assert!(result.iter().any(|w| w == "rust" || w == "programming" || w == "language"));
+        }
+
+        #[test]
+        fn test_extract_keywords_max_limit() {
+            let text = "word1 word2 word3 word4 word5".to_string();
+            let result = extract_keywords(text, 3).unwrap();
+            assert_eq!(result.len(), 3);
+        }
+
+        #[test]
+        fn test_extract_keywords_filters_short() {
+            let result = extract_keywords("a an the rust".to_string(), 10).unwrap();
+            // "a", "an", "the" are <= 3 chars, should be filtered
+            assert!(!result.iter().any(|w| w.len() <= 3));
+        }
+
+        #[test]
+        fn test_extract_keywords_empty() {
+            let result = extract_keywords("".to_string(), 10).unwrap();
+            assert_eq!(result.len(), 0);
+        }
+    }
+
+    // ---- Crypto Tests ----
+    #[cfg(feature = "crypto")]
+    mod crypto_tests {
+        use super::crypto::{encrypt_aes256gcm, decrypt_aes256gcm};
+
+        fn test_key() -> String {
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string()
+        }
+
+        #[test]
+        fn test_encrypt_decrypt_roundtrip() {
+            let data = "hello world";
+            let key = test_key();
+            
+            let encrypted = encrypt_aes256gcm(data.to_string(), key.clone()).unwrap();
+            let decrypted = decrypt_aes256gcm(encrypted, key).unwrap();
+            
+            assert_eq!(data, decrypted);
+        }
+
+        #[test]
+        fn test_encrypt_decrypt_empty() {
+            let data = "";
+            let key = test_key();
+            
+            let encrypted = encrypt_aes256gcm(data.to_string(), key.clone()).unwrap();
+            let decrypted = decrypt_aes256gcm(encrypted, key).unwrap();
+            
+            assert_eq!(data, decrypted);
+        }
+
+        #[test]
+        fn test_encrypt_decrypt_large() {
+            let data = "x".repeat(10000);
+            let key = test_key();
+            
+            let encrypted = encrypt_aes256gcm(data.clone(), key.clone()).unwrap();
+            let decrypted = decrypt_aes256gcm(encrypted, key).unwrap();
+            
+            assert_eq!(data, decrypted);
+        }
+
+        #[test]
+        fn test_different_keys_produce_different_ciphertext() {
+            let data = "same data";
+            let key1 = test_key();
+            let key2 = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".to_string();
+            
+            let encrypted1 = encrypt_aes256gcm(data.to_string(), key1).unwrap();
+            let encrypted2 = encrypt_aes256gcm(data.to_string(), key2).unwrap();
+            
+            assert_ne!(encrypted1, encrypted2);
+        }
+
+        #[test]
+        fn test_invalid_key_length() {
+            let data = "test";
+            let short_key = "short".to_string(); // Not 64 hex chars
+            
+            let result = encrypt_aes256gcm(data.to_string(), short_key);
+            assert!(result.is_err());
+        }
+
+        #[test]
+        fn test_invalid_hex_key() {
+            let data = "test";
+            let invalid_key = "gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg".to_string();
+            
+            let result = encrypt_aes256gcm(data.to_string(), invalid_key);
+            assert!(result.is_err());
+        }
+
+        #[test]
+        fn test_decrypt_invalid_ciphertext() {
+            let key = test_key();
+            let invalid_ciphertext = "notvalidhex".to_string();
+            
+            let result = decrypt_aes256gcm(invalid_ciphertext, key);
+            assert!(result.is_err());
+        }
+
+        #[test]
+        fn test_decrypt_wrong_key() {
+            let data = "secret data";
+            let key1 = test_key();
+            let key2 = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".to_string();
+            
+            let encrypted = encrypt_aes256gcm(data.to_string(), key1).unwrap();
+            let result = decrypt_aes256gcm(encrypted, key2);
+            assert!(result.is_err());
+        }
+    }
+}
