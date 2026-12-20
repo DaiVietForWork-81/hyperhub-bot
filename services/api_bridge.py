@@ -13,6 +13,7 @@ import logging
 import os
 import re
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import discord
@@ -495,6 +496,43 @@ class BotAPIBridge:
         # Endpoints Discord Webhook Handshake & Kết Nối Thời Gian Thực (Web <-> Bot)
         self.app.router.add_get("/api/webhook/handshake", self.handle_webhook_handshake)
         self.app.router.add_post("/api/webhook/handshake", self.handle_webhook_handshake)
+        # Phục vụ trực tiếp bản build Web/dist (Unified Server: 1 chỗ duy nhất, 0 Turso, 0 Tunnel)
+        web_dist_env = (os.environ.get("WEB_DIST_DIR") or "").strip()
+        default_dist = Path(__file__).resolve().parent.parent.parent / "Web" / "dist"
+        self._web_dist_dir = Path(web_dist_env).resolve() if web_dist_env else default_dist.resolve()
+        if self._web_dist_dir.is_dir() and (self._web_dist_dir / "index.html").is_file():
+            self.app.router.add_get("/", self.handle_spa_static)
+            self.app.router.add_get("/{path:.*}", self.handle_spa_static)
+            logger.info("🌐 Unified Server: đang phục vụ Web SPA từ %s", self._web_dist_dir)
+
+    async def handle_spa_static(self, request: web.Request) -> web.StreamResponse:
+        """Phục vụ tệp tĩnh Web/dist và SPA fallback (không đụng /api/*, chống path traversal)."""
+        rel = request.match_info.get("path", "").lstrip("/")
+        if rel == "api" or rel.startswith("api/"):
+            return web.json_response({"error": "Not Found"}, status=404)
+
+        root = self._web_dist_dir
+        if rel:
+            candidate = (root / rel).resolve()
+            try:
+                is_inside = candidate.is_relative_to(root)
+            except AttributeError:
+                is_inside = str(candidate).startswith(str(root) + os.sep)
+            if is_inside and candidate.is_file():
+                resp = web.FileResponse(candidate)
+                if rel.startswith("assets/"):
+                    resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+                else:
+                    resp.headers["Cache-Control"] = "public, max-age=3600"
+                return resp
+            # Tệp có đuôi mở rộng nhưng không tồn tại -> 404 thay vì trả HTML
+            if "." in Path(rel).name:
+                return web.Response(status=404, text="Not Found")
+
+        index_file = root / "index.html"
+        resp = web.FileResponse(index_file)
+        resp.headers["Cache-Control"] = "no-cache"
+        return resp
 
     async def handle_status(self, request: web.Request) -> web.Response:
         """GET /api/status: Trả về trạng thái hoạt động của Bot."""
