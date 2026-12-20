@@ -3,9 +3,6 @@
 
 use pyo3::prelude::*;
 
-#[cfg(feature = "ocr")]
-mod ocr;
-
 /// Initialize the Rust library
 #[pymodule]
 fn orbit_bot_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -32,7 +29,6 @@ fn orbit_bot_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
-#[cfg(feature = "ocr")]
 mod ocr {
     use super::*;
     use image::{DynamicImage, GenericImageView, ImageFormat, Luma};
@@ -148,6 +144,7 @@ mod ocr {
     fn ocr_image_impl(image_path: &str, config: OcrConfig) -> anyhow::Result<OcrResult> {
         let start = std::time::Instant::now();
         let img = image::open(image_path)?;
+        let (orig_w, orig_h) = img.dimensions();
         let processed = preprocess_image(img, &config)?;
 
         let temp_path = format!("{}.preprocessed.png", image_path);
@@ -167,8 +164,8 @@ mod ocr {
             confidence: tess.get_mean_confidence() as f32,
             language: config.languages.clone(),
             processing_time_ms: std::time::Instant::now().elapsed().as_millis() as u64,
-            width: 0,
-            height: 0,
+            width: orig_w,
+            height: orig_h,
         })
     }
 }

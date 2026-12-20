@@ -39,7 +39,6 @@ ADMIN_ROLE_IDS = {
     1567911298103255113,  # 🛡️ Admin (Orbit | Toán)
     1567911301630394580,  # ⚔️ Mod (Orbit | Toán)
 }
-BOT_OWNER_ID = 1529864608813416449
 DISCORD_GUILD_ID = 1532265330079174697
 WEB_SYNC_WEBHOOK_ID = int(getattr(settings, "WEB_SYNC_WEBHOOK_ID", 1568882621470089247) or 1568882621470089247)
 # Đã vô hiệu hóa hoàn toàn Webhook báo cáo cũ (Bot kết nối trực tiếp với Web qua 7 lớp bảo mật)
@@ -177,7 +176,7 @@ class BotAPIBridge:
         if self._is_valid_bot_api_secret(token):
             return {
                 "is_admin": True,
-                "user_id": BOT_OWNER_ID,
+                "user_id": "0",
                 "username": "Bot Administrator (Secret Key)",
                 "display_name": "Administrator",
                 "role_name": "👑 Owner",
@@ -198,7 +197,7 @@ class BotAPIBridge:
             return None
 
         # Bot Owner luôn có quyền Admin cao nhất (100% Full Control)
-        if user_id == BOT_OWNER_ID or (settings.OWNER_ID and user_id == settings.OWNER_ID):
+        if settings.OWNER_ID and user_id == settings.OWNER_ID:
             return {
                 "is_admin": True,
                 "user_id": str(user_id),
@@ -302,7 +301,7 @@ class BotAPIBridge:
         except (ValueError, TypeError):
             return "no_token"
 
-        if user_id == BOT_OWNER_ID or (settings.OWNER_ID and user_id == settings.OWNER_ID):
+        if settings.OWNER_ID and user_id == settings.OWNER_ID:
             return "owner"
         guild = self.bot.get_guild(DISCORD_GUILD_ID) or (self.bot.guilds[0] if self.bot.guilds else None)
         if not guild:
@@ -3925,7 +3924,7 @@ class BotAPIBridge:
                     "display_name": getattr(m, "display_name", getattr(m, "name", str(m.id))),
                     "avatar_url": m.display_avatar.url if getattr(m, "display_avatar", None) else "",
                     "is_bot": getattr(m, "bot", False),
-                    "is_owner": (m.id == guild.owner_id) or (m.id == BOT_OWNER_ID),
+                    "is_owner": (m.id == guild.owner_id),
                     "is_admin": bool(getattr(m.guild_permissions, "administrator", False)),
                     "top_role": top_r["name"] if top_r else "@everyone",
                     "top_color": top_r["color"] if top_r else "#94A3B8",
@@ -5315,7 +5314,7 @@ class BotAPIBridge:
                 uid_str = str(m.id)
                 member_ids.append(uid_str)
                 role_ids = {r.id for r in getattr(m, "roles", [])}
-                is_owner = (m.id == BOT_OWNER_ID) or (settings.OWNER_ID and m.id == settings.OWNER_ID) or (guild.owner_id == m.id)
+                is_owner = (settings.OWNER_ID and m.id == settings.OWNER_ID) or (guild.owner_id == m.id)
                 is_adm = is_owner or getattr(m.guild_permissions, "administrator", False) or bool(role_ids.intersection(ADMIN_ROLE_IDS))
                 if is_adm:
                     admins_map[uid_str] = {
@@ -5345,7 +5344,7 @@ class BotAPIBridge:
         if not secret:
             return
         local_base = f"http://127.0.0.1:{settings.BOT_API_PORT}"
-        headers = {"X-Bot-Secret": secret}
+        headers = {}
         snapshot_routes = [
             ("admin_roles", "/api/admin/roles"),
             ("admin_channels", "/api/admin/channels"),
@@ -5454,9 +5453,7 @@ class BotAPIBridge:
             return
 
         local_base = f"http://127.0.0.1:{settings.BOT_API_PORT}"
-        internal_secret = (getattr(settings, "BOT_API_SECRET", "") or "").strip()
-        # shortcut: falls back to BOT_API_SECRET until BOT_RPC_SECRET is set in both Bot/.env and Vercel
-        rpc_secret = (getattr(settings, "BOT_RPC_SECRET", "") or internal_secret).strip()
+        rpc_secret = (getattr(settings, "BOT_RPC_SECRET", "") or "").strip()
         has_mutated = False
 
         async with _aiohttp.ClientSession(timeout=_aiohttp.ClientTimeout(total=25.0)) as sess:
@@ -5479,7 +5476,7 @@ class BotAPIBridge:
                     continue
                 rpc_ts = str(req_headers.get("X-Rpc-Timestamp") or "").strip()
                 rpc_sig = str(req_headers.get("X-Rpc-Signature") or "").strip()
-                verified_admin = "1" if str(req_headers.get("X-Vercel-Verified-Admin") or "") == "1" else "0"
+                verified_admin = "0"
                 if not rpc_ts or not rpc_sig:
                     await turso_db.execute("UPDATE bot_rpc_queue SET status = 'done', response_status = 401, response_body = ?, updated_at = ? WHERE id = ?", '{"error":"Missing RPC HMAC signature"}', int(time.time()), rpc_id)
                     continue
@@ -5499,10 +5496,8 @@ class BotAPIBridge:
                 if not _hmac.compare_digest(exp_sig, rpc_sig):
                     await turso_db.execute("UPDATE bot_rpc_queue SET status = 'done', response_status = 403, response_body = ?, updated_at = ? WHERE id = ?", '{"error":"Invalid RPC HMAC Signature"}', int(time.time()), rpc_id)
                     continue
-                # Chỉ gắn X-Bot-Secret sau khi HMAC hợp lệ và cờ quyền đã được ký
+                # X-Bot-Secret không được tự gắn từ phía Bot; chỉ accept header do client gửi và đã ký HMAC
                 req_headers = {k: v for k, v in req_headers.items() if str(k).lower() != "x-bot-secret"}
-                if verified_admin == "1" and internal_secret:
-                    req_headers["X-Bot-Secret"] = internal_secret
                 if method in ("POST", "PATCH", "DELETE", "PUT"):
                     has_mutated = True
                 req_headers["Content-Type"] = req_headers.get("Content-Type", "application/json")

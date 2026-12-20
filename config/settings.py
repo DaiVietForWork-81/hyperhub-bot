@@ -221,7 +221,7 @@ if HAS_PYDANTIC:
             description="Async SQLAlchemy database URL",
         )
         TURSO_DATABASE_URL: str = Field(
-            default="https://daiviet-daiviet.aws-ap-northeast-1.turso.io",
+            default="",
             description="Turso libSQL Database URL",
         )
         TURSO_AUTH_TOKEN: str = Field(
@@ -746,7 +746,7 @@ else:
             self.DATABASE_URL = db_url
 
             self.TURSO_DATABASE_URL = os.environ.get(
-                "TURSO_DATABASE_URL", "https://daiviet-daiviet.aws-ap-northeast-1.turso.io"
+                "TURSO_DATABASE_URL", ""
             )
             self.TURSO_AUTH_TOKEN = os.environ.get("TURSO_AUTH_TOKEN", "")
             self.WEB_SYNC_WEBHOOK_ID = int(
