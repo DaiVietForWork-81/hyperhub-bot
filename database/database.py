@@ -489,6 +489,79 @@ class Database:
         await self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_study_profiles_xp ON study_profiles (study_xp DESC, current_streak DESC)"
         )
+        # Bảng lưu shard kênh Discord #database và hệ thống học tập (thay thế Turso)
+        await self._conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS discord_archive_channels (
+                shard INTEGER PRIMARY KEY,
+                channel_id INTEGER NOT NULL UNIQUE,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+
+            CREATE TABLE IF NOT EXISTS exam_attempts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                discord_id TEXT NOT NULL,
+                doc_id INTEGER DEFAULT 0,
+                course_id TEXT DEFAULT '',
+                lesson_id TEXT DEFAULT '',
+                subject TEXT DEFAULT '',
+                score_10 REAL DEFAULT 0,
+                raw_earned REAL DEFAULT 0,
+                raw_max REAL DEFAULT 0,
+                correct_count INTEGER DEFAULT 0,
+                duration_minutes INTEGER DEFAULT 0,
+                details_json TEXT DEFAULT '',
+                attempt_key TEXT DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS course_progress_v2 (
+                discord_id TEXT NOT NULL,
+                course_id TEXT NOT NULL,
+                lesson_id TEXT NOT NULL,
+                completed_at TEXT NOT NULL,
+                PRIMARY KEY (discord_id, course_id, lesson_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS course_enrollments (
+                discord_id TEXT NOT NULL,
+                course_id TEXT NOT NULL,
+                path_id TEXT DEFAULT '',
+                enrolled_at TEXT NOT NULL,
+                PRIMARY KEY (discord_id, course_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS srs_mistakes (
+                discord_id TEXT NOT NULL,
+                card_id TEXT NOT NULL,
+                card_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (discord_id, card_id)
+            );
+            """
+        )
+        columns = await self.fetchall("PRAGMA table_info(exam_attempts)")
+        if not any(r["name"] == "attempt_key" for r in columns):
+            await self._conn.execute(
+                "ALTER TABLE exam_attempts ADD COLUMN attempt_key TEXT DEFAULT ''"
+            )
+        dup_row = await self.fetchone(
+            """
+            SELECT 1 FROM exam_attempts
+            WHERE attempt_key != ''
+            GROUP BY discord_id, attempt_key
+            HAVING COUNT(*) > 1
+            LIMIT 1
+            """
+        )
+        if dup_row is None:
+            await self._conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_exam_attempts_idem
+                ON exam_attempts(discord_id, attempt_key)
+                WHERE attempt_key != ''
+                """
+            )
 
     async def execute(self, sql: str, *params) -> None:
         await self.connection.execute(sql, params)

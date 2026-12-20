@@ -27,7 +27,7 @@ class TursoClient:
         # Chuẩn hóa URL sang HTTPS
         if raw_url.startswith("libsql://"):
             raw_url = raw_url.replace("libsql://", "https://")
-        elif not raw_url.startswith("http://") and not raw_url.startswith("https://"):
+        elif raw_url and not raw_url.startswith("http://") and not raw_url.startswith("https://"):
             raw_url = f"https://{raw_url}"
         self.base_url = raw_url.rstrip("/")
         self.auth_token = (auth_token or settings.TURSO_AUTH_TOKEN or "").strip()

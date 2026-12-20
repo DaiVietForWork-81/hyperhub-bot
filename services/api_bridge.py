@@ -359,11 +359,36 @@ class BotAPIBridge:
 
     @web.middleware
     async def _auth_middleware(self, request: web.Request, handler: Any) -> web.Response:
-        """Kiểm tra token cho các endpoint POST, DELETE, PATCH, PUT / yêu cầu bảo mật."""
+        """Kiểm tra HMAC RPC (nếu gateway gửi chữ ký) và token cho các endpoint ghi."""
+        # Nếu request từ gateway Vercel có header HMAC thì bắt buộc xác thực fail-closed (±300s)
+        rpc_ts = request.headers.get("X-Rpc-Timestamp", "").strip()
+        rpc_sig = request.headers.get("X-Rpc-Signature", "").strip()
+        if (rpc_ts or rpc_sig) and request.path != "/api/documents/upload":
+            import hashlib as _hashlib
+            import hmac as _hmac
+            rpc_secret = (getattr(settings, "BOT_RPC_SECRET", "") or "").strip()
+            if not rpc_secret:
+                return web.json_response({"error": "BOT_RPC_SECRET not configured"}, status=503)
+            if not rpc_ts or not rpc_sig:
+                return web.json_response({"error": "Missing RPC HMAC signature"}, status=401)
+            try:
+                ts_int = int(rpc_ts)
+            except ValueError:
+                return web.json_response({"error": "Invalid RPC timestamp"}, status=401)
+            if abs(int(time.time()) - ts_int) > 300:
+                return web.json_response({"error": "RPC signature expired"}, status=401)
+            raw_body = b""
+            if request.method not in ("GET", "HEAD", "OPTIONS"):
+                raw_body = await request.read()
+            prefix = f"{rpc_ts}:{request.method}:{request.raw_path}:0:".encode("utf-8")
+            exp_sig = _hmac.new(rpc_secret.encode("utf-8"), prefix + raw_body, _hashlib.sha256).hexdigest()
+            if not _hmac.compare_digest(exp_sig, rpc_sig):
+                return web.json_response({"error": "Invalid RPC HMAC signature"}, status=403)
+
         if request.method in ("POST", "DELETE", "PATCH", "PUT"):
-            # Endpoint upload, import_gdrive, notify, account/link, study, forum, admin và system endpoints sẽ tự kiểm tra xác thực bên trong handler
+            # Endpoint tự xác thực Bearer OAuth / OTP / admin bên trong handler
             if (
-                request.path in ("/api/documents/upload", "/api/documents/sync_pending", "/api/documents/import_gdrive", "/api/notify", "/api/account/link", "/api/account/verify-member", "/api/account/verify-code", "/api/study/checkin", "/api/webhook/handshake")
+                request.path in ("/api/documents/upload", "/api/documents/sync_pending", "/api/documents/import_gdrive", "/api/notify", "/api/account/link", "/api/account/verify-member", "/api/account/verify-code", "/api/study/checkin", "/api/webhook/handshake", "/api/courses/progress", "/api/courses/enroll")
                 or request.path.startswith("/api/study/")
                 or request.path.startswith("/api/forum/")
                 or request.path.startswith("/api/admin/")
@@ -408,6 +433,15 @@ class BotAPIBridge:
         self.app.router.add_get("/api/study/profile/{discord_id}", self.handle_study_profile)
         self.app.router.add_post("/api/study/checkin", self.handle_study_checkin)
         self.app.router.add_get("/api/study/leaderboard", self.handle_study_leaderboard)
+        # Endpoints Học tập, Khóa học & SRS (SQLite bot.db thay thế Turso)
+        for _path, _handler in (
+            ("/api/study/exam_attempts", self.handle_exam_attempts),
+            ("/api/courses/progress", self.handle_course_progress),
+            ("/api/courses/enroll", self.handle_course_enroll),
+            ("/api/study/srs", self.handle_study_srs),
+        ):
+            self.app.router.add_get(_path, _handler)
+            self.app.router.add_post(_path, _handler)
         # Endpoints Kho Tài Liệu & Đề Thi
         self.app.router.add_get("/api/documents", self.handle_get_documents)
         self.app.router.add_get("/api/documents/stats", self.handle_document_stats)
@@ -4973,12 +5007,14 @@ class BotAPIBridge:
                 user_name=user_name,
             )
 
-        # Kích hoạt đồng bộ 2 chiều ngay lập tức
-        asyncio.create_task(self._process_turso_rpc_queue())
-        asyncio.create_task(self._push_turso_telemetry_snapshot())
-        if time.monotonic() - self._last_webhook_reconcile_ts >= 15.0 or event_type in ("web_boot", "handshake", "manual_sync"):
-            self._last_webhook_reconcile_ts = time.monotonic()
-            asyncio.create_task(self._reconcile_turso_sqlite_tables())
+        # Kích hoạt đồng bộ 2 chiều ngay lập tức (chỉ khi Turso còn cấu hình)
+        from database.turso_client import turso_db
+        if turso_db.is_configured:
+            asyncio.create_task(self._process_turso_rpc_queue())
+            asyncio.create_task(self._push_turso_telemetry_snapshot())
+            if time.monotonic() - self._last_webhook_reconcile_ts >= 15.0 or event_type in ("web_boot", "handshake", "manual_sync"):
+                self._last_webhook_reconcile_ts = time.monotonic()
+                asyncio.create_task(self._reconcile_turso_sqlite_tables())
 
         ping = round(self.bot.latency * 1000, 2) if hasattr(self.bot, "latency") and self.bot.latency == self.bot.latency else 0.0
         return web.json_response({
@@ -5116,16 +5152,18 @@ class BotAPIBridge:
         except Exception:
             pass
 
-        # 2. Kích hoạt xử lý hàng đợi RPC + đẩy Telemetry + đối soát CSDL 2 chiều ngay lập tức
+        # 2. Kích hoạt xử lý hàng đợi RPC + đẩy Telemetry + đối soát CSDL 2 chiều (chỉ khi Turso còn cấu hình)
         try:
-            await self._process_turso_rpc_queue()
-            await self._push_turso_telemetry_snapshot()
-            if event_type != "rpc_wakeup" or (now_mono - self._last_webhook_reconcile_ts >= 30.0):
-                self._last_webhook_reconcile_ts = now_mono
-                asyncio.create_task(self._reconcile_turso_sqlite_tables())
-                intake_cog = self.bot.get_cog("DocumentIntakeCog")
-                if intake_cog and hasattr(intake_cog, "sync_pending_turso_documents"):
-                    asyncio.create_task(intake_cog.sync_pending_turso_documents())
+            from database.turso_client import turso_db
+            if turso_db.is_configured:
+                await self._process_turso_rpc_queue()
+                await self._push_turso_telemetry_snapshot()
+                if event_type != "rpc_wakeup" or (now_mono - self._last_webhook_reconcile_ts >= 30.0):
+                    self._last_webhook_reconcile_ts = now_mono
+                    asyncio.create_task(self._reconcile_turso_sqlite_tables())
+                    intake_cog = self.bot.get_cog("DocumentIntakeCog")
+                    if intake_cog and hasattr(intake_cog, "sync_pending_turso_documents"):
+                        asyncio.create_task(intake_cog.sync_pending_turso_documents())
         except Exception as sync_err:
             logger.debug(f"Webhook immediate sync error: {sync_err}")
 
@@ -5188,7 +5226,10 @@ class BotAPIBridge:
     async def start(self) -> None:
         """Khởi chạy HTTP Server trên background task."""
         # Luôn đăng ký listener lắng nghe Discord Webhook 1568882621470089247 ngay cả khi port local bận
-        if not self._turso_relay_task: self._turso_relay_task = asyncio.create_task(self._turso_relay_loop())
+        # Chỉ bật Turso relay loop khi TURSO_DATABASE_URL + TURSO_AUTH_TOKEN được cấu hình
+        from database.turso_client import turso_db
+        if turso_db.is_configured and not self._turso_relay_task:
+            self._turso_relay_task = asyncio.create_task(self._turso_relay_loop())
         self._webhook_listener_registered = True
         if True:
             logger.info(
@@ -5222,7 +5263,10 @@ class BotAPIBridge:
             f"🚀 Bot API Bridge đang hoạt động tại http://{settings.BOT_API_HOST}:{settings.BOT_API_PORT}"
         )
         # Khởi chạy cầu nối 2 chiều trực tiếp với Vercel qua Turso Cloud (Zero-ngrok / Zero-Cloudflare)
-        if not self._turso_relay_task: self._turso_relay_task = asyncio.create_task(self._turso_relay_loop())
+        # Chỉ bật Turso relay loop khi TURSO_DATABASE_URL + TURSO_AUTH_TOKEN được cấu hình
+        from database.turso_client import turso_db
+        if turso_db.is_configured and not self._turso_relay_task:
+            self._turso_relay_task = asyncio.create_task(self._turso_relay_loop())
 
     async def _init_turso_bridge_tables(self) -> None:
         """Khởi tạo bảng lưu trạng thái thực thi (bot_kv_store) và hàng đợi RPC 2 chiều (bot_rpc_queue) trên Turso Cloud."""
@@ -6503,6 +6547,289 @@ class BotAPIBridge:
             },
             status=201,
         )
+
+    async def _learning_user(self, request: web.Request) -> str | None:
+        """Xác thực OAuth Discord Bearer fail-closed cho Learning System API."""
+        header = request.headers.get("Authorization", "")
+        if not header.startswith("Bearer "):
+            return None
+        token = header[7:].strip()
+        if not token:
+            return None
+        user = await self._verify_discord_bearer_token(token)
+        if not user or user.get("verified") is False:
+            return None
+        return str(user.get("id") or "").strip() or None
+
+    async def handle_exam_attempts(self, request: web.Request) -> web.Response:
+        """GET/POST /api/study/exam_attempts trên bot.db (attempt_key idempotency, is_partial_key)."""
+        headers = {"Cache-Control": "private, no-store"}
+        uid = await self._learning_user(request)
+        if not uid:
+            return web.json_response({"error": "Unauthorized"}, status=401, headers=headers)
+
+        if request.method == "GET":
+            raw_limit = request.query.get("limit", "20")
+            try:
+                limit = max(1, min(int(float(raw_limit)), 100))
+            except (TypeError, ValueError):
+                limit = 20
+            rows = await self.bot.db.fetchall(
+                """
+                SELECT id, doc_id, course_id, lesson_id, subject,
+                       score_10, raw_earned, raw_max, correct_count,
+                       duration_minutes, created_at, details_json
+                FROM exam_attempts
+                WHERE discord_id = ?
+                ORDER BY id DESC LIMIT ?
+                """,
+                uid,
+                limit,
+            )
+            attempts = []
+            for r in rows:
+                item = dict(r)
+                raw_details = item.pop("details_json", "")
+                try:
+                    details = json.loads(raw_details or "null")
+                except (TypeError, ValueError):
+                    details = None
+                item["is_partial_key"] = isinstance(details, dict) and details.get("is_partial_key") is True
+                attempts.append(item)
+            return web.json_response({"success": True, "attempts": attempts}, headers=headers)
+
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON"}, status=400, headers=headers)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "Payload must be an object"}, status=400, headers=headers)
+
+        import math
+        try:
+            doc_id = int(body.get("doc_id") or 0)
+            score_10 = float(body.get("score_10") or 0)
+            raw_earned = float(body.get("raw_earned") or 0)
+            raw_max = float(body.get("raw_max") or 0)
+            correct_count = int(body.get("correct_count") or 0)
+            duration_minutes = int(body.get("duration_minutes") or 0)
+        except (TypeError, ValueError):
+            return web.json_response({"error": "Invalid numeric fields"}, status=400, headers=headers)
+
+        if (
+            not math.isfinite(score_10) or score_10 < 0 or score_10 > 10
+            or not math.isfinite(raw_earned) or not math.isfinite(raw_max)
+            or raw_earned < 0 or raw_max < 0 or raw_earned > raw_max + 0.001
+            or doc_id < 0 or correct_count < 0
+            or duration_minutes < 0 or duration_minutes > 600
+        ):
+            return web.json_response({"error": "Score or duration out of range"}, status=400, headers=headers)
+
+        course_id = str(body.get("course_id") or "").strip()[:120]
+        lesson_id = str(body.get("lesson_id") or "").strip()[:120]
+        subject = str(body.get("subject") or "").strip()[:80]
+        attempt_key = str(body.get("attempt_key") or "").strip()[:100]
+        raw_det = body.get("details")
+        details_json = json.dumps(raw_det, ensure_ascii=False) if raw_det is not None else str(body.get("details_json") or "")
+        if len(details_json) > 8000:
+            return web.json_response({"error": "details_json too large"}, status=400, headers=headers)
+
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        async with self.bot.db.connection.execute(
+            """
+            INSERT OR IGNORE INTO exam_attempts
+            (discord_id, doc_id, course_id, lesson_id, subject,
+             score_10, raw_earned, raw_max, correct_count,
+             duration_minutes, details_json, attempt_key, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            RETURNING id
+            """,
+            (uid, doc_id, course_id, lesson_id, subject, score_10, raw_earned, raw_max, correct_count, duration_minutes, details_json, attempt_key, now_iso),
+        ) as cur:
+            row = await cur.fetchone()
+        await self.bot.db.connection.commit()
+        return web.json_response({"success": True, "id": row[0] if row else 0}, headers=headers)
+
+    async def handle_course_progress(self, request: web.Request) -> web.Response:
+        """GET/POST /api/courses/progress trên bot.db (course_progress_v2 3-col PK)."""
+        headers = {"Cache-Control": "private, no-store"}
+        uid = await self._learning_user(request)
+        if not uid:
+            return web.json_response({"error": "Unauthorized"}, status=401, headers=headers)
+
+        if request.method == "GET":
+            course_id = str(request.query.get("course_id") or "").strip()[:120]
+            where = " WHERE CAST(discord_id AS TEXT) = ?"
+            params: list[Any] = [uid]
+            if course_id:
+                where += " AND course_id = ?"
+                params.append(course_id)
+            legacy = await self.bot.db.fetchone(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='course_progress'"
+            )
+            tables = ["course_progress", "course_progress_v2"] if legacy else ["course_progress_v2"]
+            progress: dict[tuple[str, str], dict[str, Any]] = {}
+            for tbl in tables:
+                rows = await self.bot.db.fetchall(f"SELECT course_id, lesson_id, completed_at FROM {tbl}{where}", *params)
+                for r in rows:
+                    progress[(r["course_id"], r["lesson_id"])] = dict(r)
+            return web.json_response({"success": True, "progress": list(progress.values())}, headers=headers)
+
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON"}, status=400, headers=headers)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "Payload must be an object"}, status=400, headers=headers)
+        course_id = str(body.get("course_id") or "").strip()[:120]
+        lesson_id = str(body.get("lesson_id") or "").strip()[:120]
+        if not course_id or not lesson_id:
+            return web.json_response({"error": "course_id and lesson_id are required"}, status=400, headers=headers)
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        await self.bot.db.execute(
+            """
+            INSERT INTO course_progress_v2 (discord_id, course_id, lesson_id, completed_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(discord_id, course_id, lesson_id)
+            DO UPDATE SET completed_at = excluded.completed_at
+            """,
+            uid,
+            course_id,
+            lesson_id,
+            now_iso,
+        )
+        return web.json_response({"success": True}, headers=headers)
+
+    async def handle_course_enroll(self, request: web.Request) -> web.Response:
+        """GET/POST /api/courses/enroll trên bot.db."""
+        headers = {"Cache-Control": "private, no-store"}
+        uid = await self._learning_user(request)
+        if not uid:
+            return web.json_response({"error": "Unauthorized"}, status=401, headers=headers)
+
+        if request.method == "GET":
+            rows = await self.bot.db.fetchall(
+                "SELECT course_id, path_id, enrolled_at FROM course_enrollments WHERE discord_id = ?",
+                uid,
+            )
+            return web.json_response({"success": True, "enrollments": [dict(r) for r in rows]}, headers=headers)
+
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON"}, status=400, headers=headers)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "Payload must be an object"}, status=400, headers=headers)
+        course_id = str(body.get("course_id") or "").strip()[:120]
+        path_id = str(body.get("path_id") or "").strip()[:120]
+        if not course_id:
+            return web.json_response({"error": "course_id is required"}, status=400, headers=headers)
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        await self.bot.db.execute(
+            """
+            INSERT INTO course_enrollments (discord_id, course_id, path_id, enrolled_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(discord_id, course_id) DO UPDATE SET
+                path_id = CASE WHEN excluded.path_id != '' THEN excluded.path_id ELSE course_enrollments.path_id END,
+                enrolled_at = excluded.enrolled_at
+            """,
+            uid,
+            course_id,
+            path_id,
+            now_iso,
+        )
+        return web.json_response({"success": True}, headers=headers)
+
+    async def handle_study_srs(self, request: web.Request) -> web.Response:
+        """GET/POST /api/study/srs trên bot.db (batch 1..30, LWW, clamp future timestamp)."""
+        headers = {"Cache-Control": "private, no-store"}
+        uid = await self._learning_user(request)
+        if not uid:
+            return web.json_response({"error": "Unauthorized"}, status=401, headers=headers)
+
+        if request.method == "GET":
+            rows = await self.bot.db.fetchall(
+                "SELECT card_json, updated_at FROM srs_mistakes WHERE discord_id = ? ORDER BY updated_at DESC LIMIT 300",
+                uid,
+            )
+            cards = []
+            for r in rows:
+                try:
+                    c = json.loads(r["card_json"])
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(c, dict):
+                    c["updatedAt"] = r["updated_at"]
+                    cards.append(c)
+            return web.json_response({"success": True, "cards": cards}, headers=headers)
+
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON"}, status=400, headers=headers)
+        if not isinstance(body, dict) or not isinstance(body.get("cards"), list):
+            return web.json_response({"error": "cards array is required"}, status=400, headers=headers)
+        raw_cards = body["cards"]
+        if len(raw_cards) < 1 or len(raw_cards) > 30:
+            return web.json_response({"error": "cards batch size must be 1..30"}, status=400, headers=headers)
+
+        now = datetime.datetime.now(datetime.timezone.utc)
+        max_ts = now + datetime.timedelta(minutes=5)
+        args: list[Any] = []
+        for card in raw_cards:
+            if not isinstance(card, dict):
+                return web.json_response({"error": "Each card must be an object"}, status=400, headers=headers)
+            try:
+                doc_id = int(card.get("docId"))
+                q_num = int(card.get("questionNum"))
+                interval_idx = int(card.get("intervalIndex"))
+                mistake_cnt = int(card.get("mistakeCount"))
+            except (TypeError, ValueError):
+                return web.json_response({"error": "Invalid SRS card integers"}, status=400, headers=headers)
+            expected_id = f"{doc_id}_q{q_num}"
+            if (
+                doc_id <= 0 or q_num <= 0 or card.get("id") != expected_id
+                or interval_idx < 0 or interval_idx > 4 or mistake_cnt < 1
+            ):
+                return web.json_response({"error": "Invalid SRS card fields"}, status=400, headers=headers)
+            raw_ts = str(card.get("updatedAt") or card.get("lastReviewedAt") or "").strip()
+            try:
+                ts = datetime.datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+                if ts.tzinfo is None:
+                    ts = ts.replace(tzinfo=datetime.timezone.utc)
+                ts_utc = min(ts.astimezone(datetime.timezone.utc), max_ts)
+            except ValueError:
+                return web.json_response({"error": "Invalid SRS updatedAt timestamp"}, status=400, headers=headers)
+            updated = ts_utc.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+            normalized = dict(card)
+            normalized["id"] = expected_id
+            normalized["docId"] = doc_id
+            normalized["questionNum"] = q_num
+            normalized["intervalIndex"] = interval_idx
+            normalized["mistakeCount"] = mistake_cnt
+            normalized["updatedAt"] = updated
+            if "questionText" in normalized and normalized["questionText"] is not None:
+                normalized["questionText"] = str(normalized["questionText"])[:800]
+            if "docTitle" in normalized and normalized["docTitle"] is not None:
+                normalized["docTitle"] = str(normalized["docTitle"])[:200]
+            card_json = json.dumps(normalized, ensure_ascii=False)
+            if len(card_json) > 4000:
+                return web.json_response({"error": "SRS card JSON too large"}, status=400, headers=headers)
+            args.extend([uid, expected_id, card_json, updated])
+
+        placeholders = ",".join(["(?,?,?,?)"] * len(raw_cards))
+        await self.bot.db.execute(
+            f"""
+            INSERT INTO srs_mistakes (discord_id, card_id, card_json, updated_at)
+            VALUES {placeholders}
+            ON CONFLICT(discord_id, card_id) DO UPDATE SET
+                card_json = excluded.card_json,
+                updated_at = excluded.updated_at
+            WHERE excluded.updated_at > srs_mistakes.updated_at
+            """,
+            *args,
+        )
+        return web.json_response({"success": True, "count": len(raw_cards)}, headers=headers)
 
     async def stop(self) -> None:
         """Dừng HTTP Server an toàn."""

@@ -169,12 +169,13 @@ class CompetitiveProgrammingBot(commands.Bot):
 
         # Orbit Services & Database initialization
         self.settings = settings
-        self.db = Database(Path("data/bot.db"))
+        self.db = Database(Path(__file__).resolve().parent / "data" / "bot.db")
         self.cooldowns = CooldownRepository(self.db)
         self.moderation = ModerationRepository(self.db)
         self.config = ConfigRepository(self.db)
         self.scheduler = BanScheduler(self, self.moderation)
         self._cleanup_task: asyncio.Task | None = None
+        self._archive_task: asyncio.Task | None = None
         self._ready_initialized: bool = False
         self._channels_setup_done: bool = False
 
@@ -186,16 +187,16 @@ class CompetitiveProgrammingBot(commands.Bot):
             concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="OrbitWorker")
         )
 
-        # Kiểm tra CSDL bot.db có tồn tại hay không, nếu mất dữ liệu -> Tự động khôi phục từ Discord
+        # Kiểm tra data/bot.db có tồn tại hay không; chỉ khôi phục khi thiếu/rỗng (không ghi đè DB hợp lệ)
         try:
-            from services.backup_service import PRIMARY_DB_PATH, backup_service
-            if not PRIMARY_DB_PATH.exists() or PRIMARY_DB_PATH.stat().st_size == 0:
-                logger.warning("⚠️ Không tìm thấy tệp bot.db hoặc CSDL rỗng! Đang kích hoạt tự động khôi phục từ Discord...")
-                restored = await backup_service.restore_latest_from_discord(self)
+            from services.backup_service import backup_service
+            if not self.db.path.exists() or self.db.path.stat().st_size == 0:
+                logger.warning("⚠️ Không tìm thấy data/bot.db hoặc CSDL rỗng! Đang khôi phục từ Discord #database...")
+                restored = await backup_service.restore_latest_archive_from_discord(self, self.db.path)
                 if restored:
-                    logger.info("✨ [Self-Healing] Đã tự động khôi phục CSDL bot.db từ bản sao lưu Discord thành công!")
+                    logger.info("✨ [Self-Healing] Đã tự động khôi phục data/bot.db từ Discord #database!")
         except Exception as re:
-            logger.warning(f"[Self-Healing] Không thể tự động khôi phục CSDL từ Discord: {re}")
+            logger.warning(f"[Self-Healing] Không thể tự động khôi phục data/bot.db từ Discord: {re}")
 
         logger.info("Đang khởi tạo cấu trúc bảng cơ sở dữ liệu...")
         await init_db()
@@ -337,9 +338,11 @@ class CompetitiveProgrammingBot(commands.Bot):
         self.loop.create_task(self._start_ban_scheduler())
         self.loop.create_task(self._periodic_mod_cleanup())
 
-        # Khởi chạy vòng lặp tự động sao lưu CSDL định kỳ (mỗi 6 tiếng)
+        # Khởi chạy vòng lặp tự động sao lưu CSDL cục bộ (mỗi 6 tiếng) + sync 30s dirty-check lên Discord #database
         from services.backup_service import backup_service
         self.loop.create_task(backup_service.start_backup_loop(self))
+        if not self._archive_task or self._archive_task.done():
+            self._archive_task = self.loop.create_task(backup_service.start_archive_loop(self))
 
         # Khởi chạy Bot & Web API Bridge (cho phép Web kết nối và tương tác thời gian thực)
         if getattr(settings, "BOT_API_ENABLED", True):
@@ -596,6 +599,16 @@ class CompetitiveProgrammingBot(commands.Bot):
     async def close(self) -> None:
         """Xử lý đóng tiến trình và giải phóng tài nguyên an toàn khi tắt bot."""
         logger.info("Đang bắt đầu quá trình tắt bot an toàn...")
+
+        # Dừng worker sync Discord trước khi đóng SQLite
+        if self._archive_task and not self._archive_task.done():
+            self._archive_task.cancel()
+            try:
+                await self._archive_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
 
         # Đóng toàn bộ database và HTTP session
         try:

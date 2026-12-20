@@ -104,6 +104,11 @@ if HAS_PYDANTIC:
             default=25,
             description="Dung lượng tối đa mỗi phần chẻ (MB) khi offload file lớn lên Discord (nâng theo Nitro boost)",
         )
+        ARCHIVE_MAX_MESSAGES_PER_CHANNEL: int = Field(
+            default=500,
+            ge=1,
+            description="Ngưỡng số tin nhắn tối đa mỗi kênh #database trước khi tự tạo shard #database-2, #database-3, ...",
+        )
         ROLE_HYPER_ELITE_ID: int = Field(
             default=1550901268392972299,
             description="Role Gói Hyper Elite (VVIP - Vô hạn Token)",
@@ -565,6 +570,9 @@ else:
             )
             self.ARCHIVE_CHUNK_MB = int(
                 os.environ.get("ARCHIVE_CHUNK_MB", "25") or "25"
+            )
+            self.ARCHIVE_MAX_MESSAGES_PER_CHANNEL = max(
+                1, int(os.environ.get("ARCHIVE_MAX_MESSAGES_PER_CHANNEL", "500") or "500")
             )
             self.ROLE_HYPER_ELITE_ID = int(
                 os.environ.get("ROLE_HYPER_ELITE_ID", "1550901268392972299") or "1550901268392972299"
