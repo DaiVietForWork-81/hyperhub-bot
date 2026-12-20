@@ -383,6 +383,10 @@ if HAS_PYDANTIC:
             default="",
             description="Mã khóa bí mật (Bearer/Header Secret) xác thực giữa Bot và Web (bắt buộc cấu hình qua biến môi trường .env)",
         )
+        BOT_RPC_SECRET: str = Field(
+            default="",
+            description="Khóa HMAC-SHA256 dùng chung với Vercel (BOT_RPC_SECRET) để xác thực hàng đợi Turso RPC",
+        )
         WEB_SYNC_WEBHOOK_ID: int = Field(
             default=1568882621470089247,
             description="ID của Discord Webhook đồng bộ tín hiệu khi Web khởi động / sử dụng",

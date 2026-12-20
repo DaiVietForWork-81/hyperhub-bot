@@ -53,6 +53,7 @@ class BotAPIBridge:
         self.bot = bot
         self._token_cache: dict[str, tuple[dict, float]] = {}
         self._exam_rate_limits: dict[str, list[float]] = {}
+        self._turso_relay_task: asyncio.Task | None = None
         self._upload_rate_limits: dict[str, list[float]] = {}
         self._import_rate_limits: dict[str, list[float]] = {}
         self._general_rate_limits: dict[str, list[float]] = {}
@@ -192,27 +193,6 @@ class BotAPIBridge:
                 logger.warning(f"Từ chối admin: tài khoản {user_data.get('id')} chưa xác minh email")
                 return None
             user_id = int(user_data.get("id", 0))
-        else:
-            # Hỗ trợ xác thực dự phòng qua X-Discord-User-Id nếu đã xác thực 2 bước trong linked_accounts
-            raw_hdr_uid = (request.headers.get("X-Discord-User-Id") or request.query.get("admin_uid") or "").strip()
-            if raw_hdr_uid.isdigit():
-                cand_uid = int(raw_hdr_uid)
-                is_verified_link = (cand_uid == BOT_OWNER_ID) or (settings.OWNER_ID and cand_uid == settings.OWNER_ID)
-                if not is_verified_link and hasattr(self.bot, "db") and self.bot.db:
-                    try:
-                        lrow = await self.bot.db.fetchone(
-                            "SELECT verified, username, global_name FROM linked_accounts WHERE discord_id = ?",
-                            cand_uid,
-                        )
-                        if lrow and int(lrow[0] or 0) == 1:
-                            is_verified_link = True
-                            user_data = {"id": str(cand_uid), "username": lrow[1] or str(cand_uid), "global_name": lrow[2] or lrow[1], "verified": True}
-                    except Exception:
-                        pass
-                if is_verified_link:
-                    user_id = cand_uid
-                    if not user_data:
-                        user_data = {"id": str(cand_uid), "username": "Owner", "global_name": "Owner", "verified": True}
 
         if not user_id:
             return None
@@ -306,7 +286,7 @@ class BotAPIBridge:
         elif "X-Bot-Secret" in request.headers:
             token = request.headers["X-Bot-Secret"].strip()
 
-        if token and token == settings.BOT_API_SECRET:
+        if token and self._is_valid_bot_api_secret(token):
             return "secret"
         if not token:
             return "no_token"
@@ -5474,7 +5454,9 @@ class BotAPIBridge:
             return
 
         local_base = f"http://127.0.0.1:{settings.BOT_API_PORT}"
-        secret = (getattr(settings, "BOT_API_SECRET", "") or "").strip()
+        internal_secret = (getattr(settings, "BOT_API_SECRET", "") or "").strip()
+        # shortcut: falls back to BOT_API_SECRET until BOT_RPC_SECRET is set in both Bot/.env and Vercel
+        rpc_secret = (getattr(settings, "BOT_RPC_SECRET", "") or internal_secret).strip()
         has_mutated = False
 
         async with _aiohttp.ClientSession(timeout=_aiohttp.ClientTimeout(total=25.0)) as sess:
@@ -5484,32 +5466,45 @@ class BotAPIBridge:
                 path = r.get("path") or "/api/status"
                 raw_headers = r.get("headers") or "{}"
                 raw_body = r.get("body") or ""
-                if method in ("POST", "PATCH", "DELETE", "PUT"):
-                    has_mutated = True
 
                 try:
                     req_headers = _json.loads(raw_headers) if raw_headers else {}
                 except Exception:
                     req_headers = {}
 
-                # Nếu Vercel đã xác thực quyền Admin/Secret, gắn X-Bot-Secret để thực thi nội bộ
-                # Bảo mật Lớp 4: Xác thực chữ ký HMAC-SHA256 & Anti-Replay (±300s)
+                # Bảo mật Lớp 4 (fail-closed): Bắt buộc chữ ký HMAC-SHA256 & Anti-Replay (±300s)
+                import hmac as _hmac, hashlib as _hashlib
+                if not rpc_secret:
+                    await turso_db.execute("UPDATE bot_rpc_queue SET status = 'done', response_status = 503, response_body = ?, updated_at = ? WHERE id = ?", '{"error":"BOT_RPC_SECRET not configured"}', int(time.time()), rpc_id)
+                    continue
                 rpc_ts = str(req_headers.get("X-Rpc-Timestamp") or "").strip()
                 rpc_sig = str(req_headers.get("X-Rpc-Signature") or "").strip()
-                if secret and rpc_ts and rpc_sig:
-                    import hmac as _hmac, hashlib as _hashlib
-                    try:
-                        if abs(int(time.time()) - int(rpc_ts)) > 300:
-                            await turso_db.execute("UPDATE bot_rpc_queue SET status = 'done', response_status = 401, response_body = ?, updated_at = ? WHERE id = ?", '{"error":"RPC Replay Expired"}', int(time.time()), rpc_id)
-                            continue
-                        exp_sig = _hmac.new(secret.encode("utf-8"), f"{rpc_ts}:{method}:{path}:{raw_body}".encode("utf-8"), _hashlib.sha256).hexdigest()
-                        if not _hmac.compare_digest(exp_sig, rpc_sig):
-                            await turso_db.execute("UPDATE bot_rpc_queue SET status = 'done', response_status = 403, response_body = ?, updated_at = ? WHERE id = ?", '{"error":"Invalid RPC HMAC Signature"}', int(time.time()), rpc_id)
-                            continue
-                    except Exception:
-                        pass
-                if req_headers.get("X-Vercel-Verified-Admin") == "1" and secret:
-                    req_headers["X-Bot-Secret"] = secret
+                verified_admin = "1" if str(req_headers.get("X-Vercel-Verified-Admin") or "") == "1" else "0"
+                if not rpc_ts or not rpc_sig:
+                    await turso_db.execute("UPDATE bot_rpc_queue SET status = 'done', response_status = 401, response_body = ?, updated_at = ? WHERE id = ?", '{"error":"Missing RPC HMAC signature"}', int(time.time()), rpc_id)
+                    continue
+                try:
+                    ts_int = int(rpc_ts)
+                except ValueError:
+                    await turso_db.execute("UPDATE bot_rpc_queue SET status = 'done', response_status = 401, response_body = ?, updated_at = ? WHERE id = ?", '{"error":"Invalid RPC timestamp"}', int(time.time()), rpc_id)
+                    continue
+                if abs(int(time.time()) - ts_int) > 300:
+                    await turso_db.execute("UPDATE bot_rpc_queue SET status = 'done', response_status = 401, response_body = ?, updated_at = ? WHERE id = ?", '{"error":"RPC Replay Expired"}', int(time.time()), rpc_id)
+                    continue
+                exp_sig = _hmac.new(
+                    rpc_secret.encode("utf-8"),
+                    f"{rpc_ts}:{method}:{path}:{verified_admin}:{raw_body}".encode("utf-8"),
+                    _hashlib.sha256,
+                ).hexdigest()
+                if not _hmac.compare_digest(exp_sig, rpc_sig):
+                    await turso_db.execute("UPDATE bot_rpc_queue SET status = 'done', response_status = 403, response_body = ?, updated_at = ? WHERE id = ?", '{"error":"Invalid RPC HMAC Signature"}', int(time.time()), rpc_id)
+                    continue
+                # Chỉ gắn X-Bot-Secret sau khi HMAC hợp lệ và cờ quyền đã được ký
+                req_headers = {k: v for k, v in req_headers.items() if str(k).lower() != "x-bot-secret"}
+                if verified_admin == "1" and internal_secret:
+                    req_headers["X-Bot-Secret"] = internal_secret
+                if method in ("POST", "PATCH", "DELETE", "PUT"):
+                    has_mutated = True
                 req_headers["Content-Type"] = req_headers.get("Content-Type", "application/json")
 
                 resp_status = 500
