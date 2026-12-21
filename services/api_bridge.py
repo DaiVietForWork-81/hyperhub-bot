@@ -1585,9 +1585,9 @@ class BotAPIBridge:
                 },
             )
 
-        # 3. Nếu có download_url (Discord CDN), chuyển tiếp trực tiếp (Redirect 302) để tải ngay
+        # 3. Nếu có download_url (Discord CDN), chuyển tiếp trực tiếp (Redirect 302, no-store vì link có hạn)
         if download_url:
-            raise web.HTTPFound(download_url)
+            raise web.HTTPFound(download_url, headers={"Cache-Control": "no-store"})
 
         # Không redirect trực tiếp tới kênh lưu trữ nội bộ
 
