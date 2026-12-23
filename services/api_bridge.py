@@ -171,7 +171,13 @@ class BotAPIBridge:
     async def handle_account_logout(self, request: web.Request) -> web.Response:
         return web.json_response({"ok": True})
 
-    async def _verify_admin_access(self, request: web.Request, *, require_full_control: bool = True) -> dict | None:
+    async def _verify_admin_access(
+        self,
+        request: web.Request,
+        *,
+        guild: discord.Guild | None = None,
+        require_full_control: bool = True,
+    ) -> dict | None:
         """Xác thực quyền Quản trị viên (4 role Admin, Bot Owner, Guild Owner/Administrator).
         Điều kiện bắt buộc với token Discord OAuth2:
         1. Token hợp lệ (Discord /users/@me)
@@ -196,6 +202,8 @@ class BotAPIBridge:
                 "username": "Bot Administrator (Secret Key)",
                 "display_name": "Administrator",
                 "role_name": "👑 Owner",
+                "tier": "owner",
+                "full_control": True,
             }
 
         user_data = None
@@ -232,8 +240,9 @@ class BotAPIBridge:
                 },
             }
 
-        # Kiểm tra vai trò trong Discord Server
-        guild = self.bot.get_guild(DISCORD_GUILD_ID) or (self.bot.guilds[0] if self.bot.guilds else None)
+        # Kiểm tra vai trò trong Discord Server mục tiêu (ngăn cross-guild escalation)
+        if guild is None:
+            guild = self.bot.get_guild(DISCORD_GUILD_ID) or (self.bot.guilds[0] if self.bot.guilds else None)
         if not guild:
             return None
 
@@ -3590,13 +3599,12 @@ class BotAPIBridge:
 
     async def handle_admin_roles(self, request: web.Request) -> web.Response:
         """GET /api/admin/roles?guild_id=...: Lấy toàn bộ hệ thống Role kèm phân cấp, màu sắc, quyền hạn và số thành viên."""
-        admin_info = await self._verify_admin_access(request)
-        if not admin_info:
-            return web.json_response({"error": "Forbidden", "message": "Yêu cầu quyền Quản trị viên"}, status=403)
-
         guild = self._resolve_target_guild(request)
         if not guild:
             return web.json_response({"error": "Máy chủ Discord không khả dụng"}, status=503)
+        admin_info = await self._verify_admin_access(request, guild=guild, require_full_control=False)
+        if not admin_info:
+            return web.json_response({"error": "Forbidden", "message": "Yêu cầu quyền Quản trị viên"}, status=403)
 
         bot_top_pos = guild.me.top_role.position if guild.me and guild.me.top_role else 999
         sorted_roles = sorted(guild.roles, key=lambda r: r.position, reverse=True)
@@ -3633,10 +3641,6 @@ class BotAPIBridge:
 
     async def handle_admin_create_role(self, request: web.Request) -> web.Response:
         """POST /api/admin/roles: Tạo Role mới trên máy chủ Discord."""
-        admin_info = await self._verify_admin_access(request)
-        if not admin_info:
-            return web.json_response({"error": "Forbidden", "message": "Yêu cầu quyền Quản trị viên"}, status=403)
-
         try:
             body = await request.json()
         except Exception:
@@ -3645,6 +3649,9 @@ class BotAPIBridge:
         guild = self._resolve_target_guild(request, body)
         if not guild:
             return web.json_response({"error": "Máy chủ Discord không khả dụng"}, status=503)
+        admin_info = await self._verify_admin_access(request, guild=guild)
+        if not admin_info:
+            return web.json_response({"error": "Forbidden", "message": "Yêu cầu quyền Quản trị viên"}, status=403)
 
         name = str(body.get("name") or "").strip()[:100]
         if not name:
@@ -3681,10 +3688,6 @@ class BotAPIBridge:
 
     async def handle_admin_edit_role(self, request: web.Request) -> web.Response:
         """PATCH /api/admin/roles/{role_id}: Chỉnh sửa tên, màu sắc, hoist, mentionable, quyền hạn hoặc vị trí Role."""
-        admin_info = await self._verify_admin_access(request)
-        if not admin_info:
-            return web.json_response({"error": "Forbidden", "message": "Yêu cầu quyền Quản trị viên"}, status=403)
-
         role_id_str = request.match_info.get("role_id", "")
         if not role_id_str.isdigit():
             return web.json_response({"error": "role_id không hợp lệ"}, status=400)
@@ -3697,6 +3700,9 @@ class BotAPIBridge:
         guild = self._resolve_target_guild(request, body)
         if not guild:
             return web.json_response({"error": "Máy chủ Discord không khả dụng"}, status=503)
+        admin_info = await self._verify_admin_access(request, guild=guild)
+        if not admin_info:
+            return web.json_response({"error": "Forbidden", "message": "Yêu cầu quyền Quản trị viên"}, status=403)
 
         role = guild.get_role(int(role_id_str))
         if not role:
@@ -3755,10 +3761,6 @@ class BotAPIBridge:
 
     async def handle_admin_delete_role(self, request: web.Request) -> web.Response:
         """DELETE /api/admin/roles/{role_id}: Xóa Role khỏi máy chủ."""
-        admin_info = await self._verify_admin_access(request)
-        if not admin_info:
-            return web.json_response({"error": "Forbidden", "message": "Yêu cầu quyền Quản trị viên"}, status=403)
-
         role_id_str = request.match_info.get("role_id", "")
         if not role_id_str.isdigit():
             return web.json_response({"error": "role_id không hợp lệ"}, status=400)
@@ -3766,6 +3768,9 @@ class BotAPIBridge:
         guild = self._resolve_target_guild(request)
         if not guild:
             return web.json_response({"error": "Máy chủ Discord không khả dụng"}, status=503)
+        admin_info = await self._verify_admin_access(request, guild=guild)
+        if not admin_info:
+            return web.json_response({"error": "Forbidden", "message": "Yêu cầu quyền Quản trị viên"}, status=403)
 
         role = guild.get_role(int(role_id_str))
         if not role:
@@ -3787,10 +3792,6 @@ class BotAPIBridge:
 
     async def handle_admin_align_roles(self, request: web.Request) -> web.Response:
         """POST /api/admin/roles/align: Căn chỉnh tự động toàn bộ thứ tự, màu sắc, quyền hạn Role và gán Role chuẩn."""
-        admin_info = await self._verify_admin_access(request)
-        if not admin_info:
-            return web.json_response({"error": "Forbidden", "message": "Yêu cầu quyền Quản trị viên"}, status=403)
-
         try:
             body = await request.json()
         except Exception:
@@ -3799,6 +3800,9 @@ class BotAPIBridge:
         guild = self._resolve_target_guild(request, body)
         if not guild:
             return web.json_response({"error": "Máy chủ Discord không khả dụng"}, status=503)
+        admin_info = await self._verify_admin_access(request, guild=guild)
+        if not admin_info:
+            return web.json_response({"error": "Forbidden", "message": "Yêu cầu quyền Quản trị viên"}, status=403)
 
         try:
             from cogs.rolemanager import align_orbit_guild_roles
@@ -3810,10 +3814,6 @@ class BotAPIBridge:
 
     async def handle_admin_member_roles(self, request: web.Request) -> web.Response:
         """POST /api/admin/members/{user_id}/roles: Cấp (add), gỡ (remove) hoặc đặt lại (set) Role cho thành viên."""
-        admin_info = await self._verify_admin_access(request)
-        if not admin_info:
-            return web.json_response({"error": "Forbidden", "message": "Yêu cầu quyền Quản trị viên"}, status=403)
-
         user_id_str = request.match_info.get("user_id", "")
         if not user_id_str.isdigit():
             return web.json_response({"error": "user_id không hợp lệ"}, status=400)
@@ -3826,6 +3826,9 @@ class BotAPIBridge:
         guild = self._resolve_target_guild(request, body)
         if not guild:
             return web.json_response({"error": "Máy chủ Discord không khả dụng"}, status=503)
+        admin_info = await self._verify_admin_access(request, guild=guild)
+        if not admin_info:
+            return web.json_response({"error": "Forbidden", "message": "Yêu cầu quyền Quản trị viên"}, status=403)
 
         target_id = int(user_id_str)
         member = guild.get_member(target_id)
@@ -3887,13 +3890,12 @@ class BotAPIBridge:
 
     async def handle_admin_channels(self, request: web.Request) -> web.Response:
         """GET /api/admin/channels: Liệt kê toàn bộ kênh text & voice trong server kèm trạng thái khóa."""
-        admin_info = await self._verify_admin_access(request)
-        if not admin_info:
-            return web.json_response({"error": "Forbidden", "message": "Yêu cầu quyền Quản trị viên"}, status=403)
-
         guild = self._resolve_target_guild(request)
         if not guild:
             return web.json_response({"error": "Máy chủ Discord không khả dụng"}, status=503)
+        admin_info = await self._verify_admin_access(request, guild=guild, require_full_control=False)
+        if not admin_info:
+            return web.json_response({"error": "Forbidden", "message": "Yêu cầu quyền Quản trị viên"}, status=403)
 
         channels = []
         categories = []
@@ -3933,13 +3935,12 @@ class BotAPIBridge:
 
     async def handle_admin_members(self, request: web.Request) -> web.Response:
         """GET /api/admin/members?search=<từ khóa>&limit=100: Liệt kê thành viên kèm danh sách Role & quyền hạn."""
-        admin_info = await self._verify_admin_access(request)
-        if not admin_info:
-            return web.json_response({"error": "Forbidden", "message": "Yêu cầu quyền Quản trị viên"}, status=403)
-
         guild = self._resolve_target_guild(request)
         if not guild:
             return web.json_response({"error": "Máy chủ Discord không khả dụng"}, status=503)
+        admin_info = await self._verify_admin_access(request, guild=guild, require_full_control=False)
+        if not admin_info:
+            return web.json_response({"error": "Forbidden", "message": "Yêu cầu quyền Quản trị viên"}, status=403)
 
         query = (request.query.get("search", "") or "").strip()
         try:
@@ -4428,18 +4429,17 @@ class BotAPIBridge:
 
     async def handle_admin_create_channel(self, request: web.Request) -> web.Response:
         """POST /api/admin/channels {name, kind: voice|text, category_id?, user_limit?, topic?}: Tạo kênh mới."""
-        admin_info = await self._verify_admin_access(request)
-        if not admin_info:
-            return web.json_response({"error": "Forbidden", "message": "Yêu cầu quyền Quản trị viên"}, status=403)
-
-        guild = self.bot.get_guild(DISCORD_GUILD_ID) or (self.bot.guilds[0] if self.bot.guilds else None)
-        if not guild:
-            return web.json_response({"error": "Máy chủ Discord không khả dụng"}, status=503)
-
         try:
             body = await request.json()
         except Exception:
             return web.json_response({"error": "Dữ liệu JSON không hợp lệ"}, status=400)
+
+        guild = self._resolve_target_guild(request, body)
+        if not guild:
+            return web.json_response({"error": "Máy chủ Discord không khả dụng"}, status=503)
+        admin_info = await self._verify_admin_access(request, guild=guild)
+        if not admin_info:
+            return web.json_response({"error": "Forbidden", "message": "Yêu cầu quyền Quản trị viên"}, status=403)
 
         name = str(body.get("name", "")).strip()
         if not name or len(name) > 100:
@@ -4500,10 +4500,6 @@ class BotAPIBridge:
 
     async def handle_admin_delete_channel(self, request: web.Request) -> web.Response:
         """DELETE /api/admin/channels/{id}: Xóa kênh khỏi máy chủ Discord."""
-        admin_info = await self._verify_admin_access(request)
-        if not admin_info:
-            return web.json_response({"error": "Forbidden", "message": "Yêu cầu quyền Quản trị viên"}, status=403)
-
         channel_id_str = request.match_info.get("id", "")
         if not channel_id_str.isdigit():
             return web.json_response({"error": "ID kênh không hợp lệ"}, status=400)
@@ -4516,6 +4512,12 @@ class BotAPIBridge:
                 channel = None
         if not channel:
             return web.json_response({"error": "Không tìm thấy kênh trên máy chủ"}, status=404)
+        guild = getattr(channel, "guild", None)
+        if guild is None:
+            return web.json_response({"error": "Forbidden"}, status=403)
+        admin_info = await self._verify_admin_access(request, guild=guild)
+        if not admin_info:
+            return web.json_response({"error": "Forbidden", "message": "Yêu cầu quyền Quản trị viên"}, status=403)
 
         ch_name = getattr(channel, "name", channel_id_str)
         try:
@@ -4531,10 +4533,6 @@ class BotAPIBridge:
 
     async def handle_admin_channel_lockdown(self, request: web.Request) -> web.Response:
         """POST /api/admin/channels/{id}/lockdown: Khóa (lock) hoặc Mở khóa (unlock) kênh đối với @everyone."""
-        admin_info = await self._verify_admin_access(request)
-        if not admin_info:
-            return web.json_response({"error": "Forbidden", "message": "Yêu cầu quyền Quản trị viên"}, status=403)
-
         channel_id_str = request.match_info.get("id", "")
         try:
             channel_id = int(channel_id_str)
@@ -4555,6 +4553,12 @@ class BotAPIBridge:
                 channel = None
         if not channel:
             return web.json_response({"error": "Không tìm thấy kênh"}, status=404)
+        guild = getattr(channel, "guild", None)
+        if guild is None:
+            return web.json_response({"error": "Forbidden"}, status=403)
+        admin_info = await self._verify_admin_access(request, guild=guild)
+        if not admin_info:
+            return web.json_response({"error": "Forbidden", "message": "Yêu cầu quyền Quản trị viên"}, status=403)
 
         if mode in ("unlock", "open"):
             try:
@@ -6213,12 +6217,14 @@ class BotAPIBridge:
             raw_content,
         )
 
-        if web_reply_match:
+        bot_id = getattr(self.bot.user, "id", None)
+        from_bridge = bot_id is not None and author_id == str(bot_id)
+        if from_bridge and web_reply_match:
             author_id = web_reply_match.group(1)
             author_name = web_reply_match.group(2).strip()
             clean_content = web_reply_match.group(3).strip()
             source = "web"
-        elif web_starter_match:
+        elif from_bridge and web_starter_match:
             raw_poster = web_starter_match.group(2).strip()
             custom_av = web_starter_match.group(3)
             clean_content = web_starter_match.group(4).strip()
@@ -6270,6 +6276,33 @@ class BotAPIBridge:
                     data = None
                 return r.status, data
 
+    def _is_forum_thread(self, channel: Any) -> bool:
+        return (
+            isinstance(channel, dict)
+            and channel.get("type") == discord.ChannelType.public_thread.value
+            and str(channel.get("guild_id")) == str(DISCORD_GUILD_ID)
+            and str(channel.get("parent_id")) == str(self.FORUM_CHANNEL_ID)
+            and str(channel.get("id", "")).isascii()
+            and str(channel.get("id", "")).isdigit()
+        )
+
+    def _is_forum_channel(self, channel: Any) -> bool:
+        return (
+            isinstance(channel, dict)
+            and channel.get("type") == discord.ChannelType.forum.value
+            and str(channel.get("guild_id")) == str(DISCORD_GUILD_ID)
+            and str(channel.get("id")) == str(self.FORUM_CHANNEL_ID)
+        )
+
+    @staticmethod
+    def _forum_author(user: dict) -> tuple[str, str, str]:
+        author_id = str(user["id"])
+        name = str(user.get("global_name") or user.get("username") or "Thành viên Orbit")
+        avatar = user.get("avatar")
+        return author_id, name, (
+            f"https://cdn.discordapp.com/avatars/{author_id}/{avatar}.png" if avatar else ""
+        )
+
     async def handle_forum_get_threads(self, request: web.Request) -> web.Response:
         """GET /api/forum/threads: Lấy danh sách các bài thảo luận trong #💡・diễn-đàn đồng bộ với Discord."""
         now_ts = time.time()
@@ -6278,14 +6311,13 @@ class BotAPIBridge:
             return web.json_response(cached_forum[0])
 
         st_ch, ch_data = await self._discord_rest("GET", f"/channels/{self.FORUM_CHANNEL_ID}")
-        available_tags = (ch_data or {}).get("available_tags", []) if st_ch == 200 else []
+        if st_ch != 200 or not self._is_forum_channel(ch_data):
+            return web.json_response({"error": "Forum unavailable"}, status=502)
+        available_tags = ch_data.get("available_tags") or []
         tag_id_to_name = {str(t["id"]): t["name"] for t in available_tags}
 
         st_act, act_data = await self._discord_rest("GET", f"/guilds/{DISCORD_GUILD_ID}/threads/active")
-        active_threads = [
-            t for t in ((act_data or {}).get("threads") or [])
-            if str(t.get("parent_id")) == str(self.FORUM_CHANNEL_ID)
-        ] if st_act == 200 else []
+        active_threads = ((act_data or {}).get("threads") or []) if st_act == 200 else []
 
         st_arc, arc_data = await self._discord_rest("GET", f"/channels/{self.FORUM_CHANNEL_ID}/threads/archived/public")
         archived_threads = ((arc_data or {}).get("threads") or []) if st_arc == 200 else []
@@ -6293,8 +6325,10 @@ class BotAPIBridge:
         seen_ids = set()
         raw_threads = []
         for t in active_threads + archived_threads:
-            tid = str(t.get("id"))
-            if tid and tid not in seen_ids:
+            if not self._is_forum_thread(t):
+                continue
+            tid = str(t["id"])
+            if tid not in seen_ids:
                 seen_ids.add(tid)
                 raw_threads.append(t)
 
@@ -6358,15 +6392,17 @@ class BotAPIBridge:
     async def handle_forum_get_thread_detail(self, request: web.Request) -> web.Response:
         """GET /api/forum/threads/{thread_id}: Lấy chi tiết chủ đề và toàn bộ tin nhắn đồng bộ với Discord."""
         thread_id = request.match_info.get("thread_id", "").strip()
-        if not thread_id.isdigit():
+        if not re.fullmatch(r"[1-9][0-9]{0,19}", thread_id):
             return web.json_response({"error": "Invalid thread_id"}, status=400)
 
         st_t, t_data = await self._discord_rest("GET", f"/channels/{thread_id}")
-        if st_t != 200 or not isinstance(t_data, dict):
+        if st_t != 200 or not self._is_forum_thread(t_data):
             return web.json_response({"error": "Thread not found"}, status=404)
 
         st_ch, ch_data = await self._discord_rest("GET", f"/channels/{self.FORUM_CHANNEL_ID}")
-        available_tags = (ch_data or {}).get("available_tags", []) if st_ch == 200 else []
+        if st_ch != 200 or not self._is_forum_channel(ch_data):
+            return web.json_response({"error": "Thread not found"}, status=404)
+        available_tags = ch_data.get("available_tags") or []
         tag_id_to_name = {str(t["id"]): t["name"] for t in available_tags}
 
         applied = [str(x) for x in (t_data.get("applied_tags") or [])]
@@ -6397,17 +6433,20 @@ class BotAPIBridge:
 
     async def handle_forum_create_thread(self, request: web.Request) -> web.Response:
         """POST /api/forum/threads: Đăng chủ đề mới từ Web -> Bot tự động tạo bài mới trong #💡・diễn-đàn trên Discord."""
+        user = await self._verified_discord_user(request)
+        if user is None:
+            return web.json_response({"error": "Verified Discord session required"}, status=401)
         try:
             body = await request.json()
         except Exception:
             body = {}
 
+        if not isinstance(body, dict):
+            return web.json_response({"error": "Invalid JSON object"}, status=400)
         title = str(body.get("title") or "").strip()
         content = str(body.get("content") or "").strip()
         category = str(body.get("category") or "Góc thắc mắc").strip()
-        author_id = str(body.get("author_id") or "").strip()
-        author_name = str(body.get("author_name") or "Thành viên Orbit").strip()
-        author_avatar = str(body.get("author_avatar") or "").strip()
+        author_id, author_name, author_avatar = self._forum_author(user)
 
         if category not in self.FORUM_CATEGORIES:
             category = "Góc thắc mắc"
@@ -6424,7 +6463,9 @@ class BotAPIBridge:
 
         # Lấy tag ID tương ứng trên kênh #💡・diễn-đàn
         st_ch, ch_data = await self._discord_rest("GET", f"/channels/{self.FORUM_CHANNEL_ID}")
-        available_tags = (ch_data or {}).get("available_tags", []) if st_ch == 200 else []
+        if st_ch != 200 or not self._is_forum_channel(ch_data):
+            return web.json_response({"error": "Forum unavailable"}, status=502)
+        available_tags = ch_data.get("available_tags") or []
         tag_id = None
         for t in available_tags:
             if t.get("name", "").lower() == category.lower():
@@ -6432,7 +6473,8 @@ class BotAPIBridge:
                 break
 
         full_title = title if title.startswith("[") else f"[{category}] {title}"
-        poster_str = f"<@{author_id}> (`{author_name}`)" if author_id.isdigit() else f"**{author_name}**"
+        header_name = re.sub(r"[`()\r\n]", "", author_name).strip() or author_id
+        poster_str = f"<@{author_id}> (`{header_name}`)"
         discord_content = (
             f"🪐 **Chuyên mục: {category} • Orbit Forum**\n"
             f"👤 **Người đăng:** {poster_str}\n"
@@ -6452,7 +6494,7 @@ class BotAPIBridge:
             payload["applied_tags"] = [tag_id]
 
         st_create, created = await self._discord_rest("POST", f"/channels/{self.FORUM_CHANNEL_ID}/threads", payload)
-        if st_create not in (200, 201) or not isinstance(created, dict):
+        if st_create not in (200, 201) or not self._is_forum_thread(created):
             return web.json_response(
                 {"error": "Discord error", "message": "Không thể tạo bài viết trên kênh Discord #💡・diễn-đàn."},
                 status=502,
@@ -6496,18 +6538,21 @@ class BotAPIBridge:
     async def handle_forum_post_message(self, request: web.Request) -> web.Response:
         """POST /api/forum/threads/{thread_id}/messages: Gửi tin nhắn phản hồi từ Web -> đồng bộ ngay vào Thread Discord."""
         thread_id = request.match_info.get("thread_id", "").strip()
-        if not thread_id.isdigit():
+        if not re.fullmatch(r"[1-9][0-9]{0,19}", thread_id):
             return web.json_response({"error": "Invalid thread_id"}, status=400)
 
+        user = await self._verified_discord_user(request)
+        if user is None:
+            return web.json_response({"error": "Verified Discord session required"}, status=401)
         try:
             body = await request.json()
         except Exception:
             body = {}
 
+        if not isinstance(body, dict):
+            return web.json_response({"error": "Invalid JSON object"}, status=400)
         content = str(body.get("content") or "").strip()
-        author_id = str(body.get("author_id") or "").strip()
-        author_name = str(body.get("author_name") or "Thành viên Orbit").strip()
-        author_avatar = str(body.get("author_avatar") or "").strip()
+        author_id, author_name, author_avatar = self._forum_author(user)
 
         if not content:
             return web.json_response(
@@ -6515,8 +6560,12 @@ class BotAPIBridge:
                 status=400,
             )
 
-        uid_tag = author_id if author_id.isdigit() else "0"
-        discord_msg_text = f"💬 **<@{uid_tag}> ({author_name})** *(từ Orbit Web)*:\n{content[:1850]}"
+        st_t, t_data = await self._discord_rest("GET", f"/channels/{thread_id}")
+        if st_t != 200 or not self._is_forum_thread(t_data):
+            return web.json_response({"error": "Thread not found"}, status=404)
+
+        header_name = re.sub(r"[`()\r\n]", "", author_name).strip() or author_id
+        discord_msg_text = f"💬 **<@{author_id}> ({header_name})** *(từ Orbit Web)*:\n{content[:1850]}"
 
         st_post, posted = await self._discord_rest(
             "POST",

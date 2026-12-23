@@ -2,7 +2,7 @@
 
 import datetime
 
-from sqlalchemy import desc, func, select
+from sqlalchemy import case, desc, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from config.settings import settings
@@ -62,33 +62,92 @@ class UserRepository:
         if not user:
             user, _ = await self.get_or_create(discord_id)
 
-        user.total_submissions += 1
-        if is_accepted:
-            user.accepted += 1
-            user.total_solved += 1
-            if is_mode1:
-                user.mode1_solved += 1
-            else:
-                user.mode2_solved += 1
-        else:
-            user.wrong_answers += 1
+        now_utc = datetime.datetime.now(datetime.timezone.utc)
+        new_total_score_expr = case(
+            (User.total_score + score_delta < 0.0, 0.0),
+            else_=User.total_score + score_delta,
+        )
+        new_rating_expr = case(
+            (User.rating + rating_delta < 0, 0),
+            else_=User.rating + rating_delta,
+        )
+        new_max_rating_expr = case(
+            (func.coalesce(User.max_rating, 0) < new_rating_expr, new_rating_expr),
+            else_=func.coalesce(User.max_rating, 0),
+        )
 
-        user.total_score = max(0.0, user.total_score + score_delta)
-        user.rating = max(0, user.rating + rating_delta)
-        user.max_rating = max(user.max_rating or 0, user.rating)
+        values: dict[str, object] = {
+            "total_submissions": func.coalesce(User.total_submissions, 0) + 1,
+            "total_score": new_total_score_expr,
+            "rating": new_rating_expr,
+            "max_rating": new_max_rating_expr,
+            "updated_at": now_utc,
+        }
+        if is_accepted:
+            values["accepted"] = func.coalesce(User.accepted, 0) + 1
+            values["total_solved"] = func.coalesce(User.total_solved, 0) + 1
+            if is_mode1:
+                values["mode1_solved"] = func.coalesce(User.mode1_solved, 0) + 1
+            else:
+                values["mode2_solved"] = func.coalesce(User.mode2_solved, 0) + 1
+        else:
+            values["wrong_answers"] = func.coalesce(User.wrong_answers, 0) + 1
 
         if new_rank:
-            user.rank = new_rank
+            values["rank"] = new_rank
             if new_rank == "RHT1":
-                user.is_retired = True
-        elif not user.is_retired and user.rank != "RHT1":
+                values["is_retired"] = True
+
+        try:
+            await self.session.execute(
+                update(User).where(User.discord_id == discord_id).values(**values)
+            )
+            await self.session.commit()
+        except Exception:
+            await self.session.rollback()
+            # Fallback (structurally distinct): serialized ORM reload + save inside transaction.
+            user = await self.get_by_id(discord_id)
+            if not user:
+                return None
+            user.total_submissions = (user.total_submissions or 0) + 1
+            if is_accepted:
+                user.accepted = (user.accepted or 0) + 1
+                user.total_solved = (user.total_solved or 0) + 1
+                if is_mode1:
+                    user.mode1_solved = (user.mode1_solved or 0) + 1
+                else:
+                    user.mode2_solved = (user.mode2_solved or 0) + 1
+            else:
+                user.wrong_answers = (user.wrong_answers or 0) + 1
+            user.total_score = max(0.0, (user.total_score or 0.0) + score_delta)
+            user.rating = max(0, (user.rating or 0) + rating_delta)
+            user.max_rating = max(user.max_rating or 0, user.rating)
+            if new_rank:
+                user.rank = new_rank
+                if new_rank == "RHT1":
+                    user.is_retired = True
+            user.updated_at = now_utc
+            await self.session.commit()
+
+        user = await self.get_by_id(discord_id)
+        if not user:
+            return None
+        if not new_rank and not user.is_retired and user.rank != "RHT1":
             from services.rank import get_rank_by_rating
-            user.rank = get_rank_by_rating(user.rating)
-
-        user.updated_at = datetime.datetime.now(datetime.timezone.utc)
-
-        await self.session.commit()
-        await self.session.refresh(user)
+            computed_rank = get_rank_by_rating(user.rating)
+            if computed_rank != user.rank:
+                await self.session.execute(
+                    update(User)
+                    .where(
+                        User.discord_id == discord_id,
+                        User.rating == user.rating,
+                        User.is_retired.is_(False),
+                        User.rank != "RHT1",
+                    )
+                    .values(rank=computed_rank, updated_at=datetime.datetime.now(datetime.timezone.utc))
+                )
+                await self.session.commit()
+                await self.session.refresh(user)
         return user
 
     async def set_rating_and_rank(
@@ -208,37 +267,89 @@ class UserRepository:
         is_draw: bool = False,
         new_rank: str | None = None,
     ) -> User:
-        """Cập nhật điểm và thống kê Ranked 1:1 cho thí sinh."""
+        """Cập nhật điểm và thống kê Ranked 1:1 nguyên tử cho thí sinh."""
         user = await self.get_by_id(discord_id)
         if not user:
             user, _ = await self.get_or_create(discord_id)
 
-        user.ranked_rating = max(0, int(round(user.ranked_rating + rating_delta)))
-        if user.ranked_rating > user.ranked_max_rating:
-            user.ranked_max_rating = user.ranked_rating
-
+        delta_int = int(round(rating_delta))
         now_utc = datetime.datetime.now(datetime.timezone.utc)
-        user.last_duel_at = now_utc
+        new_ranked_expr = case(
+            (func.coalesce(User.ranked_rating, 0) + delta_int < 0, 0),
+            else_=func.coalesce(User.ranked_rating, 0) + delta_int,
+        )
+        new_max_ranked_expr = case(
+            (func.coalesce(User.ranked_max_rating, 0) < new_ranked_expr, new_ranked_expr),
+            else_=func.coalesce(User.ranked_max_rating, 0),
+        )
 
+        values: dict[str, object] = {
+            "ranked_rating": new_ranked_expr,
+            "ranked_max_rating": new_max_ranked_expr,
+            "last_duel_at": now_utc,
+            "updated_at": now_utc,
+        }
         if is_draw:
-            user.ranked_draws += 1
+            values["ranked_draws"] = func.coalesce(User.ranked_draws, 0) + 1
         elif is_winner:
-            user.ranked_wins += 1
-            user.ranked_streak = (user.ranked_streak or 0) + 1
-            user.ranked_max_streak = max(user.ranked_max_streak or 0, user.ranked_streak)
+            new_streak_expr = func.coalesce(User.ranked_streak, 0) + 1
+            values["ranked_wins"] = func.coalesce(User.ranked_wins, 0) + 1
+            values["ranked_streak"] = new_streak_expr
+            values["ranked_max_streak"] = case(
+                (func.coalesce(User.ranked_max_streak, 0) < new_streak_expr, new_streak_expr),
+                else_=func.coalesce(User.ranked_max_streak, 0),
+            )
         else:
-            user.ranked_losses += 1
-            user.ranked_streak = 0
+            values["ranked_losses"] = func.coalesce(User.ranked_losses, 0) + 1
+            values["ranked_streak"] = 0
 
         if new_rank:
-            user.ranked_rank = new_rank
-        else:
-            from services.rank import get_rank_by_rating
-            user.ranked_rank = get_rank_by_rating(user.ranked_rating)
+            values["ranked_rank"] = new_rank
 
-        user.updated_at = now_utc
-        await self.session.commit()
-        await self.session.refresh(user)
+        try:
+            await self.session.execute(
+                update(User).where(User.discord_id == discord_id).values(**values)
+            )
+            await self.session.commit()
+        except Exception:
+            await self.session.rollback()
+            # Fallback (structurally distinct): reload current row and apply delta directly.
+            user = await self.get_by_id(discord_id)
+            if not user:
+                user, _ = await self.get_or_create(discord_id)
+            user.ranked_rating = max(0, int(round((user.ranked_rating or 0) + rating_delta)))
+            user.ranked_max_rating = max(user.ranked_max_rating or 0, user.ranked_rating)
+            user.last_duel_at = now_utc
+            if is_draw:
+                user.ranked_draws = (user.ranked_draws or 0) + 1
+            elif is_winner:
+                user.ranked_wins = (user.ranked_wins or 0) + 1
+                user.ranked_streak = (user.ranked_streak or 0) + 1
+                user.ranked_max_streak = max(user.ranked_max_streak or 0, user.ranked_streak)
+            else:
+                user.ranked_losses = (user.ranked_losses or 0) + 1
+                user.ranked_streak = 0
+            if new_rank:
+                user.ranked_rank = new_rank
+            user.updated_at = now_utc
+            await self.session.commit()
+
+        user = await self.get_by_id(discord_id)
+        assert user is not None
+        if not new_rank:
+            from services.rank import get_rank_by_rating
+            computed_rank = get_rank_by_rating(user.ranked_rating)
+            if computed_rank != user.ranked_rank:
+                await self.session.execute(
+                    update(User)
+                    .where(
+                        User.discord_id == discord_id,
+                        User.ranked_rating == user.ranked_rating,
+                    )
+                    .values(ranked_rank=computed_rank, updated_at=datetime.datetime.now(datetime.timezone.utc))
+                )
+                await self.session.commit()
+                await self.session.refresh(user)
         return user
 
     async def get_duel_cooldown(

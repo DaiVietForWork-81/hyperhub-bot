@@ -391,6 +391,9 @@ class DuelSession:
 
         self.current_problem: DuelProblem | None = None
         self.round_timer_task: asyncio.Task | None = None
+        self._grading_inflight: int = 0
+        self._pending_timeout_eval: bool = False
+        self._round_evaluating: bool = False
         self.round_submissions: dict[int, dict] = {}
         self.history: list[RoundHistoryItem] = []
         # Track các bài đã dùng trong trận này để không lặp lại
@@ -804,6 +807,9 @@ class DuelSession:
                 await asyncio.sleep(seconds)
 
             if self.is_active:
+                if getattr(self, "_grading_inflight", 0) > 0:
+                    self._pending_timeout_eval = True
+                    return
                 await self._evaluate_round(timeout=True)
         except asyncio.CancelledError:
             pass
@@ -846,11 +852,18 @@ class DuelSession:
             f"🔒 Đã nhận bài nộp của {message.author.mention} (`{display_label}`) *(đã tự động ẩn mã nguồn để chống sao chép)*. Đang chạy Sandbox chấm điểm..."
         )
 
+        self._grading_inflight = getattr(self, "_grading_inflight", 0) + 1
+        infra_failed = False
+        infra_reason = ""
         secret_tests = self.current_problem.secret_tests
         total_tests = len(secret_tests)
         passed_tests = 0
         verdict_str = "AC"
 
+        now_utc = datetime.datetime.now(datetime.timezone.utc)
+        elapsed_sec = 15.0
+        test_case_details: list[dict] = []
+        ac_report = None
         temp_dir = tempfile.mkdtemp(prefix=f"duel_judge_{author_id}_{int(time.time() * 1000)}_")
         try:
             source_file = os.path.join(temp_dir, lang_config.source_filename)
@@ -912,7 +925,10 @@ class DuelSession:
             test_case_details: list[dict] = []
             # 1. Biên dịch mã nguồn (nếu ngôn ngữ cần biên dịch)
             compile_res = await sandbox.compile_source(work_dir=temp_dir, lang=lang_config, time_limit=5.0)
-            if not compile_res.success:
+            if compile_res.status == "INFRA_ERROR":
+                infra_failed = True
+                infra_reason = compile_res.stderr or "Docker sandbox unavailable during compilation."
+            elif not compile_res.success:
                 passed_tests = 0
                 verdict_str = "CE (Lỗi biên dịch)"
                 ce_log = (compile_res.stderr or compile_res.stdout or "Compilation Failed")[:300]
@@ -932,6 +948,10 @@ class DuelSession:
                         stdin_input=inp,
                         time_limit=2.0,
                     )
+                    if exec_res.status == "INFRA_ERROR":
+                        infra_failed = True
+                        infra_reason = exec_res.stderr or f"Docker sandbox unavailable on test #{idx + 1}."
+                        break
                     passed = False
                     if exec_res.status == "OK":
                         chk = OutputChecker.compare(actual=exec_res.stdout, expected=exp)
@@ -948,8 +968,31 @@ class DuelSession:
                     })
         except Exception as e:
             logger.error(f"Lỗi ngoại lệ khi chấm bài Sandbox duel: {e}")
+            infra_failed = True
+            infra_reason = f"Unexpected sandbox exception: {type(e).__name__}"
         finally:
+            self._grading_inflight = max(0, getattr(self, "_grading_inflight", 1) - 1)
             shutil.rmtree(temp_dir, ignore_errors=True)
+
+        if infra_failed:
+            logger.warning("Duel #%s cancelled due to sandbox INFRA_ERROR: %s", self.match_code, infra_reason)
+            self.is_active = False
+            self._pending_timeout_eval = False
+            if self.round_timer_task and not self.round_timer_task.done():
+                self.round_timer_task.cancel()
+            if self.channel and self.channel.id in duel_service.active_sessions:
+                duel_service.active_sessions.pop(self.channel.id, None)
+            try:
+                await status_msg.edit(
+                    content=(
+                        "🛠️ **Trận đấu đã bị hủy do lỗi hạ tầng Sandbox.**\n"
+                        "• Không tính thắng/thua.\n"
+                        "• Không thay đổi điểm Rating / chuỗi thắng."
+                    )
+                )
+            except Exception:
+                pass
+            return
 
         percentage = (passed_tests / total_tests) * 100 if total_tests > 0 else 0.0
         if verdict_str != "CE (Lỗi biên dịch)":
@@ -969,7 +1012,7 @@ class DuelSession:
             "lang_alias": lang_alias,
             "elapsed_seconds": elapsed_sec,
             "submitted_at": now_utc,
-            "anti_cheat": ac_report.to_dict(),
+            "anti_cheat": ac_report.to_dict() if ac_report is not None else {},
             "test_details": test_case_details,
         }
         self.round_submissions[author_id] = sub_record
@@ -980,6 +1023,10 @@ class DuelSession:
         opponent_submitted = opponent.id in self.round_submissions
 
         if not opponent_submitted:
+            if getattr(self, "_pending_timeout_eval", False) and self._grading_inflight == 0:
+                self._pending_timeout_eval = False
+                await self._evaluate_round(timeout=True)
+                return
             await status_msg.edit(
                 content=(
                     f"🔒 {message.author.mention} đã nộp bài thành công và hệ thống đã chấm xong ngầm! "
@@ -988,6 +1035,7 @@ class DuelSession:
                 )
             )
         else:
+            self._pending_timeout_eval = False
             await status_msg.edit(
                 content=(
                     f"🔒 {message.author.mention} đã nộp bài thành công và hệ thống đã chấm xong ngầm!\n"
@@ -1384,6 +1432,15 @@ class DuelSession:
         """So sánh kết quả chặng đấu giữa 2 thí sinh và cập nhật số mạng ❤️."""
         if not self.channel or not self.is_active:
             return
+        if getattr(self, "_round_evaluating", False):
+            return
+        self._round_evaluating = True
+        try:
+            await self._evaluate_round_inner(timeout=timeout)
+        finally:
+            self._round_evaluating = False
+
+    async def _evaluate_round_inner(self, timeout: bool = False) -> None:
 
         total_tests = (
             len(self.current_problem.secret_tests) if self.current_problem else 5

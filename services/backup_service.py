@@ -18,6 +18,7 @@ import os
 import shutil
 import sqlite3
 import tempfile
+import uuid
 import zipfile
 from contextlib import closing
 from pathlib import Path
@@ -137,46 +138,69 @@ class DatabaseBackupService:
         """
         BACKUP_DIR.mkdir(parents=True, exist_ok=True)
         timestamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d_%H%M%S")
-        zip_path = BACKUP_DIR / f"bot_backup_{timestamp}.zip"
-        temp_db_path = BACKUP_DIR / f"temp_backup_{timestamp}.db"
+        nonce = uuid.uuid4().hex[:8]
+        zip_path = BACKUP_DIR / f"bot_backup_{timestamp}_{nonce}.zip"
+        temp_db_path = BACKUP_DIR / f"temp_backup_{timestamp}_{nonce}.db"
+        temp_primary_path = BACKUP_DIR / f"temp_primary_{timestamp}_{nonce}.db"
 
-        # 1. Snapshot SQLite bằng Backup API (Ưu tiên data/bot.db chứa kho đề HyperHub)
-        db_source = SECONDARY_DB_PATH if (SECONDARY_DB_PATH.exists() and SECONDARY_DB_PATH.stat().st_size > 0) else PRIMARY_DB_PATH
-        if db_source.exists() and db_source.stat().st_size > 0:
+        def _snapshot(src: Path, dst: Path) -> bool:
+            if not (src.exists() and src.stat().st_size > 0):
+                return False
             try:
-                src_conn = sqlite3.connect(f"file:{db_source}?mode=ro", uri=True)
-                dst_conn = sqlite3.connect(temp_db_path)
-                src_conn.backup(dst_conn)
-                dst_conn.close()
-                src_conn.close()
+                src_conn = sqlite3.connect(f"file:{src}?mode=ro", uri=True)
+                dst_conn = sqlite3.connect(dst)
+                try:
+                    src_conn.backup(dst_conn)
+                finally:
+                    dst_conn.close()
+                    src_conn.close()
+                return True
             except Exception as e:
-                logger.warning(f"Không thể dùng sqlite backup API: {e}, fallback copy thông thường")
-                shutil.copy2(db_source, temp_db_path)
-        else:
-            logger.warning(f"Không tìm thấy file CSDL nguồn tại {db_source}")
+                # Fallback (structurally distinct): checkpoint WAL before copying a consistent snapshot.
+                logger.warning(f"Online Backup API failed for {src.name}: {e}; trying WAL checkpoint fallback")
+                try:
+                    chk_conn = sqlite3.connect(src)
+                    try:
+                        chk_conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                    finally:
+                        chk_conn.close()
+                    shutil.copy2(src, dst)
+                    return True
+                except Exception as fb_err:
+                    logger.error(f"Snapshot fallback failed for {src.name}: {fb_err}")
+                    return False
 
-        # 2. Đóng gói vào Zip (bao gồm cả data/bot.db và bot.db gốc nếu cả hai cùng tồn tại)
+        # 1. Snapshot both DBs separately via Online Backup API (with WAL checkpoint fallback)
+        has_secondary = _snapshot(SECONDARY_DB_PATH, temp_db_path)
+        has_primary = _snapshot(PRIMARY_DB_PATH, temp_primary_path) if PRIMARY_DB_PATH != SECONDARY_DB_PATH else False
+        if not has_secondary and not has_primary:
+            logger.warning("Không tìm thấy file CSDL nguồn hợp lệ để backup")
+
+        # 2. Pack into ZIP under distinct names so legacy restore never mixes DBs
         with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-            if temp_db_path.exists():
-                zf.write(temp_db_path, arcname="bot.db")
+            if has_secondary and temp_db_path.exists():
                 zf.write(temp_db_path, arcname="data/bot.db")
-            if PRIMARY_DB_PATH.exists() and PRIMARY_DB_PATH != db_source:
-                zf.write(PRIMARY_DB_PATH, arcname="sqlalchemy_bot.db")
+                zf.write(temp_db_path, arcname="bot.db")
+            elif has_primary and temp_primary_path.exists():
+                zf.write(temp_primary_path, arcname="bot.db")
+            if has_primary and temp_primary_path.exists():
+                zf.write(temp_primary_path, arcname="sqlalchemy_bot.db")
             if PROBLEMS_JSON_PATH.exists():
                 zf.write(PROBLEMS_JSON_PATH, arcname="ai_problems.json")
 
-        # Xóa temp db snapshot
-        if temp_db_path.exists():
-            try:
-                temp_db_path.unlink()
-            except Exception:
-                pass
+        for tmp_file in (temp_db_path, temp_primary_path):
+            if tmp_file.exists():
+                try:
+                    tmp_file.unlink()
+                except Exception:
+                    pass
 
         # 3. Dọn dẹp giữ tối đa 10 bản backup cục bộ
         self._rotate_local_backups()
 
         # 4. Thu thập Metadata
-        db_stats = get_db_stats(db_source) if db_source.exists() else {}
+        stats_source = PRIMARY_DB_PATH if (has_primary and PRIMARY_DB_PATH.exists()) else SECONDARY_DB_PATH
+        db_stats = get_db_stats(stats_source) if stats_source.exists() else {}
         prob_count = 0
         if PROBLEMS_JSON_PATH.exists():
             try:
@@ -594,32 +618,52 @@ class DatabaseBackupService:
             logger.error(f"Không thể tải file backup: {e}")
             return False
 
-        # Giải nén và khôi phục các tệp
+        # Giải nén vào temp, kiểm tra toàn vẹn SQLite TRƯỚC khi atomic replace bản sống
+        def _verified_extract(zf: zipfile.ZipFile, member: str, target: Path) -> bool:
+            tmp_path = BACKUP_DIR / f"restore_{uuid.uuid4().hex[:10]}.db"
+            try:
+                with zf.open(member) as src, open(tmp_path, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                test_conn = sqlite3.connect(tmp_path)
+                try:
+                    check = test_conn.execute("PRAGMA integrity_check").fetchone()
+                finally:
+                    test_conn.close()
+                if not (check and check[0] == "ok"):
+                    logger.error(f"Từ chối khôi phục {member}: integrity_check={check}")
+                    return False
+                target.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(tmp_path, target)
+                return True
+            finally:
+                if tmp_path.exists():
+                    try:
+                        tmp_path.unlink()
+                    except Exception:
+                        pass
+
         success = False
         try:
             with zipfile.ZipFile(download_path, "r") as zf:
                 namelist = zf.namelist()
-                if "bot.db" in namelist:
-                    zf.extract("bot.db", path=PROJECT_ROOT)
-                    if SECONDARY_DB_PATH.parent.exists():
-                        shutil.copy2(PRIMARY_DB_PATH, SECONDARY_DB_PATH)
-                    logger.info("✅ Đã khôi phục thành công bot.db vào project root!")
-                    success = True
+                if "data/bot.db" in namelist:
+                    if _verified_extract(zf, "data/bot.db", SECONDARY_DB_PATH):
+                        logger.info("✅ Đã xác minh & khôi phục data/bot.db!")
+                        success = True
+                elif "bot.db" in namelist:
+                    if _verified_extract(zf, "bot.db", PRIMARY_DB_PATH):
+                        logger.info("✅ Đã xác minh & khôi phục bot.db!")
+                        success = True
+                if "sqlalchemy_bot.db" in namelist:
+                    if _verified_extract(zf, "sqlalchemy_bot.db", PRIMARY_DB_PATH):
+                        logger.info("✅ Đã xác minh & khôi phục sqlalchemy_bot.db!")
+                        success = True
                 if "ai_problems.json" in namelist:
                     PROBLEMS_JSON_PATH.parent.mkdir(parents=True, exist_ok=True)
-                    zf.extract("ai_problems.json", path=PROBLEMS_JSON_PATH.parent)
+                    with zf.open("ai_problems.json") as src, open(PROBLEMS_JSON_PATH, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
                     logger.info("✅ Đã khôi phục thành công kho đề ai_problems.json!")
                     success = True
-
-            # Kiểm tra tính toàn vẹn SQLite
-            if PRIMARY_DB_PATH.exists():
-                test_conn = sqlite3.connect(PRIMARY_DB_PATH)
-                check = test_conn.execute("PRAGMA integrity_check").fetchone()
-                test_conn.close()
-                if check and check[0] == "ok":
-                    logger.info("✨ Kiểm tra tính toàn vẹn SQLite CSDL sau khôi phục: OK 100%!")
-                else:
-                    logger.warning(f"Cảnh báo integrity check SQLite: {check}")
         except Exception as e:
             logger.error(f"Lỗi giải nén và khôi phục CSDL: {e}", exc_info=True)
             return False
@@ -641,7 +685,8 @@ class DatabaseBackupService:
 
         while not bot.is_closed():
             try:
-                await asyncio.to_thread(self.create_local_backup)
+                async with self._backup_lock:
+                    await asyncio.to_thread(self.create_local_backup)
             except Exception as e:
                 logger.warning(f"Lỗi trong vòng lặp sao lưu CSDL: {e}")
             await asyncio.sleep(interval_sec)

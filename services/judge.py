@@ -1055,6 +1055,17 @@ class JudgeService:
                 lang=lang_config,
                 time_limit=max(5.0, effective_time_limit * 2.0),
             )
+            if compile_res.status == "INFRA_ERROR":
+                infra_embed = discord.Embed(
+                    title="🛠️ Hệ thống chấm bài tạm gián đoạn",
+                    description=(
+                        f"Sandbox cách ly hiện không khả dụng khi biên dịch bài cho **{problem.title}**.\n"
+                        "• Không trừ điểm Rating / Phong độ.\n"
+                        "• Không ghi nhận cooldown. Vui lòng thử lại sau."
+                    ),
+                    color=0xF59E0B,
+                )
+                return JudgeResponse(False, "System Error", infra_embed, None, 0, len(test_suite), 0.0, 0)
             if not compile_res.success:
                 rating_delta = 0
                 new_rating = old_rating
@@ -1172,7 +1183,18 @@ class JudgeService:
                 max_time = max(max_time, exec_result.execution_time)
                 max_memory = max(max_memory, exec_result.memory_used_mb)
 
-                if exec_result.status == "TLE":
+                if exec_result.status == "INFRA_ERROR":
+                    infra_embed = discord.Embed(
+                        title="🛠️ Hệ thống chấm bài tạm gián đoạn",
+                        description=(
+                            f"Sandbox cách ly gặp lỗi hạ tầng ở Test mẫu #{test.id} của **{problem.title}**.\n"
+                            "• Không trừ điểm Rating / Phong độ.\n"
+                            "• Không ghi nhận cooldown. Vui lòng thử lại sau."
+                        ),
+                        color=0xF59E0B,
+                    )
+                    return JudgeResponse(False, "System Error", infra_embed, None, 0, len(test_suite), 0.0, 0)
+                elif exec_result.status == "TLE":
                     step1_verdict = "Vượt quá thời gian (TLE)"
                     step1_failed_reason = f"Vượt quá thời gian quy định ({exec_result.execution_time:.2f}s > {problem.time_limit}s) tại Test mẫu #{test.id}."
                     step1_failed_type = test.test_type
@@ -1260,7 +1282,18 @@ class JudgeService:
                     max_time = max(max_time, t_exec.execution_time)
                     max_memory = max(max_memory, t_exec.memory_used_mb)
 
-                    if t_exec.status == "TLE":
+                    if t_exec.status == "INFRA_ERROR":
+                        infra_embed = discord.Embed(
+                            title="🛠️ Hệ thống chấm bài tạm gián đoạn",
+                            description=(
+                                f"Sandbox cách ly gặp lỗi hạ tầng tại {t_test.description} của **{problem.title}**.\n"
+                                "• Không trừ điểm Rating / Phong độ.\n"
+                                "• Không ghi nhận cooldown. Vui lòng thử lại sau."
+                            ),
+                            color=0xF59E0B,
+                        )
+                        return JudgeResponse(False, "System Error", infra_embed, None, 0, len(test_suite), 0.0, 0)
+                    elif t_exec.status == "TLE":
                         if not themis_failed_reason:
                             themis_verdict = "Vượt quá thời gian (TLE)"
                             themis_failed_reason = (
@@ -1489,6 +1522,8 @@ class JudgeService:
             # Tự động lưu trữ bài tập vào PROBLEM_ARCHIVE_CHANNEL_ID (1548627763467128912)
             try:
                 from services.problem_archive import ProblemArchiveService
+                prob_r = problem.rating or 1200
+                prob_tier = get_rank_by_rating(prob_r)
                 asyncio.create_task(
                     ProblemArchiveService.archive_problem(
                         self.bot,
