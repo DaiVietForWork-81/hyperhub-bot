@@ -28,11 +28,11 @@ import discord
 from discord.ext import commands
 
 from config.settings import settings
-from services.chunk_archive import get_chunk_size_limit
+from services.chunk_archive import get_chunk_size_limit, is_archive_channel_private as _is_channel_private
 
 logger = logging.getLogger("BackupService")
 
-BACKUP_CHANNEL_ID = 1544356764240183358
+BACKUP_CHANNEL_ID = settings.DATABASE_ARCHIVE_CHANNEL_ID
 PROJECT_ROOT = Path(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 BACKUP_DIR = PROJECT_ROOT / "backups"
 PRIMARY_DB_PATH = PROJECT_ROOT / "bot.db"
@@ -85,17 +85,6 @@ def _save_archive_state(sha: str, channel_id: int) -> None:
         encoding="utf-8",
     )
     os.replace(tmp, ARCHIVE_STATE_PATH)
-
-
-def _is_channel_private(channel: Any) -> bool:
-    """Chặn gửi DB nếu @everyone vẫn có quyền xem kênh (tránh lộ dữ liệu tài khoản)."""
-    guild = getattr(channel, "guild", None)
-    default_role = getattr(guild, "default_role", None)
-    if default_role is None or not hasattr(channel, "permissions_for"):
-        # Unit test mock không có role model đầy đủ
-        return True
-    perms = channel.permissions_for(default_role)
-    return not bool(getattr(perms, "view_channel", False) or getattr(perms, "read_messages", False))
 
 
 def compute_sha256(file_path: Path) -> str:

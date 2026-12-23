@@ -1,6 +1,7 @@
 """Permissions and rank-checking utilities with owner bypass logging."""
 
 import discord
+from typing import Any
 from discord.ext import commands
 
 from config.settings import settings

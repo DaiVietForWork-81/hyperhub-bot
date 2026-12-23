@@ -266,6 +266,7 @@ class Moderation(commands.Cog):
 
             try:
                 await interaction.guild.ban(target, reason=reason)
+                await self.moderation.remove_scheduled_unbans(interaction.guild_id, target.id)
                 success.append(target)
 
                 start_time = datetime.now(timezone.utc).isoformat()
@@ -358,10 +359,12 @@ class Moderation(commands.Cog):
             try:
                 ban_entry = await interaction.guild.fetch_ban(uid)
             except discord.NotFound:
+                await self.moderation.remove_scheduled_unbans(interaction.guild_id, uid)
                 await self._failure(interaction, "Người dùng này không bị ban.")
                 return
 
             await interaction.guild.unban(ban_entry.user, reason=reason)
+            await self.moderation.remove_scheduled_unbans(interaction.guild_id, uid)
 
             embed = embeds.mod_success_embed(
                 "Unban thành công", f"{ban_entry.user} đã được unban.", credit=self.credit

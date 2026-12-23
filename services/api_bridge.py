@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import json
 import logging
 import os
 import re
@@ -4213,6 +4214,7 @@ class BotAPIBridge:
         try:
             user_obj = discord.Object(id=target_id)
             await guild.ban(user_obj, reason=reason, delete_message_days=delete_message_days)
+            await self.bot.moderation.remove_scheduled_unbans(guild.id, target_id)
             logger.info(f"Admin {admin_info.get('username')} đã BAN user {target_id}. Lý do: {reason}")
             return web.json_response({"success": True, "message": f"Đã cấm tài khoản ID {target_id} thành công!"})
         except Exception as e:
@@ -4248,8 +4250,12 @@ class BotAPIBridge:
         try:
             user_obj = discord.Object(id=target_id)
             await guild.unban(user_obj, reason=reason)
+            await self.bot.moderation.remove_scheduled_unbans(guild.id, target_id)
             logger.info(f"Admin {admin_info.get('username')} đã UNBAN user {target_id}")
             return web.json_response({"success": True, "message": f"Đã gỡ cấm tài khoản ID {target_id} thành công!"})
+        except discord.NotFound:
+            await self.bot.moderation.remove_scheduled_unbans(guild.id, target_id)
+            return web.json_response({"success": True, "message": f"Tài khoản ID {target_id} đã được gỡ cấm trước đó."})
         except Exception as e:
             logger.error(f"Lỗi khi unban user {target_id}: {e}")
             return web.json_response({"error": f"Không thể gỡ cấm: {e}"}, status=500)
@@ -6824,9 +6830,15 @@ class BotAPIBridge:
                 mistake_cnt = int(card.get("mistakeCount"))
             except (TypeError, ValueError):
                 return web.json_response({"error": "Invalid SRS card integers"}, status=400, headers=headers)
-            expected_id = f"{doc_id}_q{q_num}"
+            source = card.get("courseSource")
+            course_card = isinstance(source, dict) and all(
+                isinstance(source.get(key), str) and re.fullmatch(r"[A-Za-z0-9_-]{1,120}", source[key])
+                for key in ("courseId", "lessonId", "questionId")
+            )
+            expected_id = f"course:{source['courseId']}:{source['lessonId']}:{source['questionId']}" if course_card else f"{doc_id}_q{q_num}"
             if (
-                doc_id <= 0 or q_num <= 0 or card.get("id") != expected_id
+                (doc_id != 0 if course_card else doc_id <= 0) or (source is not None and not course_card)
+                or q_num <= 0 or card.get("id") != expected_id
                 or interval_idx < 0 or interval_idx > 4 or mistake_cnt < 1
             ):
                 return web.json_response({"error": "Invalid SRS card fields"}, status=400, headers=headers)

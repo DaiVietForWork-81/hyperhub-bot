@@ -81,6 +81,14 @@ class ModerationRepository:
     async def get_scheduled_unbans(self) -> list[Any]:
         return await self.db.fetchall("SELECT * FROM scheduled_unbans")
 
+    async def get_scheduled_unban(self, entry_id: int):
+        return await self.db.fetchone("SELECT * FROM scheduled_unbans WHERE id = ?", entry_id)
+
+    async def remove_scheduled_unbans(self, guild_id: int, target_id: int) -> None:
+        await self.db.execute(
+            "DELETE FROM scheduled_unbans WHERE guild_id = ? AND target_id = ?", guild_id, target_id,
+        )
+
     async def remove_scheduled_unban(self, entry_id: int) -> None:
         await self.db.execute("DELETE FROM scheduled_unbans WHERE id = ?", entry_id)
 
@@ -143,6 +151,9 @@ class ModerationRepository:
         kicked_cursor = await self.db.connection.execute(
             "DELETE FROM kick_logs WHERE timestamp < ?", (cutoff,)
         )
+        muted_cursor = await self.db.connection.execute(
+            "DELETE FROM mute_logs WHERE timestamp < ?", (cutoff,)
+        )
         ban_cursor = await self.db.connection.execute(
             "DELETE FROM ban_logs WHERE start_time < ?", (cutoff,)
         )
@@ -151,11 +162,11 @@ class ModerationRepository:
         )
         await self.db.connection.commit()
 
-        kicked, banned, warned = (
-            kicked_cursor.rowcount, ban_cursor.rowcount, warn_cursor.rowcount
+        kicked, muted, banned, warned = (
+            kicked_cursor.rowcount, muted_cursor.rowcount, ban_cursor.rowcount, warn_cursor.rowcount
         )
-        if kicked or banned or warned:
+        if kicked or muted or banned or warned:
             log.info(
-                "Cleaned up %s kick(s), %s ban(s), %s warning(s) older than %s days",
-                kicked, banned, warned, days,
+                "Cleaned up %s kick(s), %s mute(s), %s ban(s), %s warning(s) older than %s days",
+                kicked, muted, banned, warned, days,
             )

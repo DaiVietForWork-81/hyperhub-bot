@@ -3,13 +3,34 @@
 import os
 import sys
 import unittest
+from types import SimpleNamespace
+import discord
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from services.chunk_archive import find_local_file, get_chunk_size_limit, split_bytes
+from services.chunk_archive import find_local_file, get_chunk_size_limit, split_bytes, is_archive_channel_private
 
 
 class TestChunkArchive(unittest.TestCase):
+    def test_archive_denies_nonstaff_role_even_when_everyone_is_hidden(self):
+        everyone = SimpleNamespace(id=1, permissions=discord.Permissions.none())
+        student = SimpleNamespace(id=2, permissions=discord.Permissions.none())
+        admin = SimpleNamespace(id=3, permissions=discord.Permissions(administrator=True))
+        visible = {1: False, 2: True, 3: True}
+        channel = SimpleNamespace(
+            guild=SimpleNamespace(roles=[everyone, student, admin], default_role=everyone, owner_id=10, me=None),
+            overwrites={}, permissions_for=lambda role: discord.Permissions(view_channel=visible[role.id]),
+        )
+        self.assertFalse(is_archive_channel_private(channel))
+        visible[2] = False
+        self.assertTrue(is_archive_channel_private(channel))
+        visible[1] = True
+        self.assertFalse(is_archive_channel_private(channel))
+        visible[1] = False
+        channel.overwrites = {discord.Object(id=99): discord.PermissionOverwrite(view_channel=True)}
+        self.assertFalse(is_archive_channel_private(channel))
+        self.assertFalse(is_archive_channel_private(SimpleNamespace()))
+
     def test_chunk_size_limit_safe(self):
         limit = get_chunk_size_limit()
         # Da do thuc te: 20MiB OK, 24MB 413 -> chot 20.000.000

@@ -122,6 +122,7 @@ COMMAND_ALLOWLIST = {
     "reload", "status",
     "kick", "ban", "unban", "mute", "unmute", "reset",
     "warn", "deletewarn", "warntest",
+    "backup_server", "restore_server", "lockdown",
     "timde", "layde", "timtailieu", "dongbokhode", "gothailieu",
     "luyende",
     # Lệnh Thi Đấu Tin Học (HyperHub CP Arena & Ranked Duel 1:1)

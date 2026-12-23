@@ -11,10 +11,12 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
+from discord.ext import commands
 import pytest
 
 from services.anti_raid_service import AntiRaidService, SpamViolation
 from services.server_backup_service import ServerBackupService, TamperAction
+from cogs.server_defense import ServerDefenseCog
 
 
 @pytest.fixture
@@ -250,6 +252,91 @@ async def test_anti_raid_purge_entities(anti_raid):
     assert 102 in success
     assert m1.ban.called
     assert m2.ban.called
+
+
+def test_emergency_slash_commands_registered():
+    assert {cmd.name for cmd in ServerDefenseCog.__cog_app_commands__} == {
+        "backup_server", "restore_server", "lockdown"
+    }
+
+
+@pytest.mark.asyncio
+async def test_restore_requires_owner_and_explicit_confirmation():
+    cog = object.__new__(ServerDefenseCog)
+    cog.backup_service = MagicMock()
+    cog.backup_service.load_latest_snapshot.return_value = {
+        "created_at": "2026-12-23", "counts": {"channels": 1}
+    }
+    cog.backup_service.restore_server_structure = AsyncMock()
+    ctx = MagicMock()
+    ctx.guild.id = 123
+    ctx.guild.owner_id = 456
+    ctx.author.id = 999
+    ctx.send = AsyncMock()
+
+    await ServerDefenseCog.restore_server_cmd.callback(cog, ctx, confirm=True)
+    cog.backup_service.load_latest_snapshot.assert_not_called()
+    cog.backup_service.restore_server_structure.assert_not_awaited()
+
+    ctx.author.id = 456
+    await ServerDefenseCog.restore_server_cmd.callback(cog, ctx)
+    cog.backup_service.restore_server_structure.assert_not_awaited()
+    assert "confirm:True" in ctx.send.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_lockdown_slash_forwards_reason_and_rejects_invalid_action():
+    cog = object.__new__(ServerDefenseCog)
+    cog.anti_raid = MagicMock()
+    cog.anti_raid.enable_lockdown = AsyncMock(return_value=2)
+    cog.anti_raid.disable_lockdown = AsyncMock(return_value=2)
+    interaction = MagicMock()
+    interaction.response.defer = AsyncMock()
+    ctx = MagicMock()
+    ctx.guild.owner_id = 456
+    ctx.author.id = 456
+    ctx.send = AsyncMock()
+    with patch.object(commands.Context, "from_interaction", new=AsyncMock(return_value=ctx)):
+        await ServerDefenseCog.lockdown_slash.callback(cog, interaction, "on", "test reason")
+    cog.anti_raid.enable_lockdown.assert_awaited_once_with(ctx.guild, reason="test reason")
+    await ServerDefenseCog.lockdown_cmd.callback(cog, ctx, "invalid")
+    cog.anti_raid.disable_lockdown.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_restore_slash_defaults_to_preview():
+    cog = object.__new__(ServerDefenseCog)
+    cog.backup_service = MagicMock()
+    cog.backup_service.load_latest_snapshot.return_value = {"created_at": "now", "counts": {}}
+    cog.backup_service.restore_server_structure = AsyncMock()
+    interaction = MagicMock()
+    interaction.response.defer = AsyncMock()
+    ctx = MagicMock()
+    ctx.guild.id = 123
+    ctx.guild.owner_id = 456
+    ctx.author.id = 456
+    ctx.send = AsyncMock()
+    with patch.object(commands.Context, "from_interaction", new=AsyncMock(return_value=ctx)):
+        await ServerDefenseCog.restore_server_slash.callback(cog, interaction)
+    cog.backup_service.restore_server_structure.assert_not_awaited()
+    assert "confirm:True" in ctx.send.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_nuke_ban_cancels_old_temporary_unban():
+    cog = object.__new__(ServerDefenseCog)
+    cog.bot = MagicMock()
+    cog.bot.moderation.remove_scheduled_unbans = AsyncMock()
+    cog.backup_service = MagicMock()
+    cog.backup_service.restore_server_structure = AsyncMock(return_value={"report": {}})
+    cog._alert_owner = AsyncMock()
+    attacker = MagicMock(id=20)
+    member = MagicMock(id=20)
+    member.ban = AsyncMock()
+    guild = MagicMock(id=10)
+    guild.get_member.return_value = member
+    await cog._handle_nuke_attack(guild, attacker, "test")
+    cog.bot.moderation.remove_scheduled_unbans.assert_awaited_once_with(10, 20)
 
 
 # =============================================================================

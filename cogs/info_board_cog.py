@@ -212,7 +212,7 @@ class InfoBoardCog(commands.Cog, name="InfoBoard"):
                     "• <#1532628139249893397> — Nội quy máy chủ & văn hóa ứng xử.\n"
                     "• <#1534148186942214226> — Giới thiệu hệ sinh thái & sơ đồ máy chủ.\n"
                     "• <#1534545282497253566> — Hệ thống vai trò, danh hiệu & đặc quyền.\n"
-                    "• <#1534148289450741770> / <#1535557678615756903> — Thông báo & cập nhật mới nhất.\n\n"
+                    "• Xem các kênh thông báo của server để theo dõi cập nhật mới nhất.\n\n"
                     "📚 **KHO ĐỀ THI & HỌC THUẬT**\n"
                     "• <#1567532842617937931> — Cổng tra cứu, xem trước & tải đề thi trên Web Hub.\n"
                     "• <#1535278288828633138> — Đóng góp đề thi, nhận **Credit vĩnh viễn + Role ✍️ Tác giả**.\n"

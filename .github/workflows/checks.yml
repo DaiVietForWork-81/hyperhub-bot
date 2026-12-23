@@ -1,0 +1,14 @@
+name: Bot regression checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install discord.py aiohttp aiosqlite 'SQLAlchemy[asyncio]' pydantic-settings python-dotenv pytest pytest-asyncio colorama psutil
+      - run: python -m pytest tests/test_moderation_regressions.py tests/test_learning_integration.py tests/test_chunk_archive.py tests/test_conflict_moderator_cog.py tests/test_server_defense.py -q -o asyncio_mode=auto

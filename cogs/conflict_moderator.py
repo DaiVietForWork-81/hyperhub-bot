@@ -5,11 +5,7 @@ Cog quản lý Giám Sát & Ngăn Chặn Xung Đột Tự Động (AI Conflict M
 Tính năng:
 - Lắng nghe tin nhắn trong Category ID được cấu hình.
 - 99% tin nhắn bình thường đi qua Phễu lọc thông minh tốn 0% CPU.
-- Khi phát hiện cãi vã thù địch leo thang:
-  + Tự động xóa tin nhắn vi phạm.
-  + Timeout (mute) cả 2 thành viên liên quan trong 5 phút.
-  + Gửi thông báo công khai trong kênh kèm lý do chi tiết.
-  + Nhắc nhở Moderators có thể dùng /unmute <@user> để gỡ phạt.
+- Khi phát hiện cãi vã thù địch leo thang: gửi báo cáo kín để Staff quyết định xử lý.
 - Cung cấp Slash Commands quản lý: /conflict_config, /conflict_learn, /conflict_dict.
 """
 
@@ -32,21 +28,6 @@ from utils.permissions import is_admin_or_owner
 log = get_logger("ConflictModeratorCog")
 
 
-class ConflictModeratorCog(commands.Cog):
-    """Cog giám sát xung đột và tự động xử lý cãi vã / gây gổ bằng AI siêu nhẹ."""
-
-    def __init__(self, bot: commands.Bot) -> None:
-        self.bot = bot
-        # Cho phép ghi đè runtime nếu admin đổi cấu hình qua slash command
-        self.monitored_category_id: int = int(
-            getattr(settings, "CONFLICT_MONITOR_CATEGORY_ID", 0) or 0
-        )
-        self.mute_duration_minutes: int = int(
-            getattr(settings, "CONFLICT_MUTE_DURATION_MINUTES", 5) or 5
-        )
-        self.active_model: str = str(
-            getattr(settings, "CONFLICT_AI_MODEL", "qwen2.5:0.5b") or "qwen2.5:0.5b"
-        )
 class StaffConflictActionView(discord.ui.View):
     """View tương tác dành riêng cho Mod/Staff/Admin xử lý thủ công các vụ tranh chấp."""
 

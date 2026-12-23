@@ -1,6 +1,7 @@
 """Configuration loader and validator for Discord Competitive Programming Bot."""
 
 import os
+import math
 
 try:
     from pydantic import Field, field_validator
@@ -24,6 +25,9 @@ if HAS_PYDANTIC:
         )
 
         DISCORD_TOKEN: str = Field(default="", description="Discord bot token")
+        credit: str = "Orbit | Vietnam"
+        log_channel_id: int = Field(default=1534148284422291516, ge=0, description="Kênh nhật ký moderation")
+        batch_delay_seconds: float = Field(default=0.5, ge=0, le=10)
         OWNER_ID: int = Field(default=0, description="Discord ID of the bot owner")
         CATEGORY_ID: int = Field(
             default=0,
@@ -515,6 +519,13 @@ else:
         def __init__(self):
             self._load_env_file()
             self.DISCORD_TOKEN = os.environ.get("DISCORD_TOKEN", "")
+            self.credit = os.environ.get("CREDIT", "Orbit | Vietnam")
+            self.log_channel_id = int(os.environ.get("LOG_CHANNEL_ID", "1534148284422291516") or "0")
+            try:
+                delay = float(os.environ.get("BATCH_DELAY_SECONDS", "0.5"))
+                self.batch_delay_seconds = max(0, min(10, delay)) if math.isfinite(delay) else 0.5
+            except ValueError:
+                self.batch_delay_seconds = 0.5
             self.OWNER_ID = int(os.environ.get("OWNER_ID", "0") or "0")
             self.CATEGORY_ID = int(os.environ.get("CATEGORY_ID", "0") or "0")
             self.CHON_ID = int(os.environ.get("CHON_ID", "0") or "0")

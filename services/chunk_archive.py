@@ -21,7 +21,7 @@ log = logging.getLogger("chunk_archive")
 
 BOT_BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-# 4 role Admin được thấy kênh chunks (đồng bộ với api_bridge.ADMIN_ROLE_IDS)
+# Role quản trị được thấy kênh chunks (đồng bộ với api_bridge.ADMIN_ROLE_IDS)
 CHUNK_ADMIN_ROLE_IDS = {
     1568845323223171112,  # 👑 Owner
     1534128845198987438,  # 👑 Đồng sáng lập
@@ -31,8 +31,27 @@ CHUNK_ADMIN_ROLE_IDS = {
 }
 
 
+def is_archive_channel_private(channel) -> bool:
+    """Require private effective permissions, including role and member overwrites."""
+    guild = getattr(channel, "guild", None)
+    if guild is None or not getattr(guild, 'roles', None) or not hasattr(channel, "permissions_for"):
+        return False
+    if channel.permissions_for(guild.default_role).view_channel:
+        return False
+    for role in guild.roles:
+        if channel.permissions_for(role).view_channel and role.id not in CHUNK_ADMIN_ROLE_IDS and not role.permissions.administrator:
+            return False
+    for target, overwrite in channel.overwrites.items():
+        if not isinstance(target, (discord.Role, discord.Member)) and overwrite.view_channel is True:
+            return False
+        if isinstance(target, discord.Member) and channel.permissions_for(target).view_channel:
+            if target.id not in (guild.owner_id, getattr(guild.me, 'id', None)) and not target.guild_permissions.administrator and not any(role.id in CHUNK_ADMIN_ROLE_IDS for role in target.roles):
+                return False
+    return True
+
+
 async def lock_archive_channel(bot, channel) -> dict[str, Any]:
-    """Khóa kênh archive: @everyone không thấy; chỉ bot + 4 role admin (+ guild owner mặc định)."""
+    """Khóa kênh archive: @everyone không thấy; chỉ bot và role quản trị."""
     if channel is None or not isinstance(channel, discord.TextChannel):
         return {"success": False, "error": "Kênh archive không hợp lệ."}
     guild = channel.guild
@@ -45,7 +64,18 @@ async def lock_archive_channel(bot, channel) -> dict[str, Any]:
             read_message_history=False,
             reason="Khóa kênh file-chunks: chỉ admin",
         )
-        # 2. Mở cho 4 role admin
+        # A role/member allow can override @everyone's deny.
+        for target, overwrite in list(channel.overwrites.items()):
+            is_staff = target.id in CHUNK_ADMIN_ROLE_IDS or target.id in (guild.owner_id, getattr(guild.me, 'id', None))
+            if isinstance(target, discord.Member):
+                is_staff = is_staff or any(role.id in CHUNK_ADMIN_ROLE_IDS for role in target.roles)
+            is_admin = bool(getattr(getattr(target, 'permissions', None), 'administrator', False) or getattr(getattr(target, 'guild_permissions', None), 'administrator', False))
+            if not is_staff and not is_admin and target.id != guild.default_role.id:
+                overwrite.view_channel = False
+                overwrite.read_message_history = False
+                overwrite.send_messages = False
+                await channel.set_permissions(target, overwrite=overwrite, reason="Archive riêng tư: chặn overwrite ngoài staff")
+        # 2. Mở cho role quản trị
         opened = []
         for rid in CHUNK_ADMIN_ROLE_IDS:
             role = guild.get_role(int(rid))
@@ -77,7 +107,7 @@ async def lock_archive_channel(bot, channel) -> dict[str, Any]:
             except Exception as e:
                 log.debug(f"Không set quyền bot: {e}")
         log.info(f"Đã khóa kênh #{channel.name}: @everyone ẩn, mở cho {opened}")
-        return {"success": True, "channel_id": str(channel.id), "opened_roles": opened}
+        return {"success": is_archive_channel_private(channel), "channel_id": str(channel.id), "opened_roles": opened}
     except Exception as e:
         log.error(f"Lỗi khóa kênh archive: {e}")
         return {"success": False, "error": str(e)[:200]}

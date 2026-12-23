@@ -160,6 +160,7 @@ class ServerDefenseCog(commands.Cog):
                     await member.ban(
                         reason=f"[Anti-Raid] Bot ngoại lai trái phép được thêm bởi {inviter or 'Không rõ'}"
                     )
+                    await self.bot.moderation.remove_scheduled_unbans(guild.id, member.id)
                     log.warning(
                         f"[UNAUTHORIZED BOT BANNED] Đã cấm bot {member} (ID: {member.id}) được thêm bởi {inviter}."
                     )
@@ -195,6 +196,8 @@ class ServerDefenseCog(commands.Cog):
                     action="ban",
                     reason=raid_event.trigger_reason,
                 )
+                for user_id in success_ids:
+                    await self.bot.moderation.remove_scheduled_unbans(guild.id, user_id)
 
                 # Báo động khẩn cấp tới Server Owner
                 await self._alert_owner(
@@ -293,6 +296,7 @@ class ServerDefenseCog(commands.Cog):
             if member:
                 # Ban ngay kẻ phá hoại
                 await member.ban(reason=f"[Anti-Nuke Defense] {reason}", delete_message_days=1)
+                await self.bot.moderation.remove_scheduled_unbans(guild.id, member.id)
                 log.info(f"Đã BAN kẻ phá hoại {attacker} thành công.")
         except Exception as e:
             log.error(f"Không thể ban kẻ phá hoại: {e}")
@@ -352,10 +356,31 @@ class ServerDefenseCog(commands.Cog):
     # 4. EMERGENCY & DEFENSE COMMANDS (PREFIX ! CHO QUẢN TRỊ VIÊN & OWNER)
     # =========================================================================
 
+    @app_commands.command(name="backup_server", description="Owner: sao lưu cấu trúc server")
+    @app_commands.guild_only()
+    async def backup_server_slash(self, interaction: discord.Interaction, note: Optional[str] = None):
+        await interaction.response.defer(ephemeral=True)
+        ctx = await commands.Context.from_interaction(interaction)
+        await self.backup_server_cmd.callback(self, ctx, note=note)
+
+    @app_commands.command(name="restore_server", description="Owner: xem snapshot hoặc xác nhận khôi phục cấu trúc")
+    @app_commands.guild_only()
+    async def restore_server_slash(self, interaction: discord.Interaction, confirm: bool = False):
+        await interaction.response.defer(ephemeral=True)
+        ctx = await commands.Context.from_interaction(interaction)
+        await self.restore_server_cmd.callback(self, ctx, confirm=confirm)
+
+    @app_commands.command(name="lockdown", description="Owner: bật/tắt phong tỏa khẩn cấp")
+    @app_commands.guild_only()
+    async def lockdown_slash(self, interaction: discord.Interaction, action: str, reason: Optional[str] = None):
+        await interaction.response.defer(ephemeral=True)
+        ctx = await commands.Context.from_interaction(interaction)
+        await self.lockdown_cmd.callback(self, ctx, action, ly_do=reason)
+
     @commands.command(name="backup_server")
     async def backup_server_cmd(self, ctx: commands.Context, *, note: Optional[str] = None) -> None:
         """[Admin/Owner] Chụp snapshot lưu trữ toàn bộ cấu trúc server ngay lập tức (!backup_server [ghi chú])."""
-        if not (ctx.author.id == settings.OWNER_ID or (isinstance(ctx.author, discord.Member) and ctx.author.guild_permissions.administrator)):
+        if not (ctx.guild and ctx.author.id in (settings.OWNER_ID, ctx.guild.owner_id)):
             await ctx.send("❌ Bạn không có quyền thực hiện lệnh này.", delete_after=10)
             return
 
@@ -385,16 +410,20 @@ class ServerDefenseCog(commands.Cog):
             await ctx.send(f"❌ Đã xảy ra lỗi khi tạo snapshot: {e}")
 
     @commands.command(name="restore_server")
-    async def restore_server_cmd(self, ctx: commands.Context) -> None:
+    async def restore_server_cmd(self, ctx: commands.Context, confirm: bool = False) -> None:
         """[Admin/Owner] Khôi phục 100% cấu trúc server từ bản snapshot (!restore_server)."""
-        if not (ctx.author.id == settings.OWNER_ID or (isinstance(ctx.author, discord.Member) and ctx.author.guild_permissions.administrator)):
+        if not (ctx.guild and ctx.author.id in (settings.OWNER_ID, ctx.guild.owner_id)):
             await ctx.send("❌ Bạn không có quyền thực hiện lệnh này.", delete_after=10)
             return
 
         guild = ctx.guild
         latest = self.backup_service.load_latest_snapshot(guild.id)
         if not latest:
-            await ctx.send("❌ Không tìm thấy bản snapshot nào của server này. Hãy dùng `!backup_server` trước.")
+            await ctx.send("❌ Không tìm thấy bản snapshot nào của server này. Hãy dùng `/backup_server` trước.")
+            return
+
+        if not confirm:
+            await ctx.send(f"Snapshot: `{latest.get('created_at')}` · `{latest.get('counts', {})}`. Khôi phục sẽ đổi tên, vị trí và quyền kênh theo bản này. Dùng `/restore_server confirm:True` để xác nhận.")
             return
 
         msg = await ctx.send("⏳ **Đang tiến hành đối chiếu và khôi phục 100% cấu trúc máy chủ...** Vui lòng đợi trong giây lát!")
@@ -461,13 +490,16 @@ class ServerDefenseCog(commands.Cog):
     @commands.command(name="lockdown")
     async def lockdown_cmd(self, ctx: commands.Context, trang_thai: str = "on", *, ly_do: Optional[str] = None) -> None:
         """[Admin/Owner] Bật hoặc tắt phong tỏa khẩn cấp (!lockdown on/off [lý do])."""
-        if not (ctx.author.id == settings.OWNER_ID or (isinstance(ctx.author, discord.Member) and ctx.author.guild_permissions.administrator)):
+        if not (ctx.guild and ctx.author.id in (settings.OWNER_ID, ctx.guild.owner_id)):
             await ctx.send("❌ Bạn không có quyền thực hiện lệnh này.", delete_after=10)
             return
 
         guild = ctx.guild
         action_reason = ly_do or f"Thực hiện bởi {ctx.author}"
         tt_lower = trang_thai.strip().lower()
+        if tt_lower not in ("on", "enable", "bat", "bật", "off", "disable", "tat", "tắt"):
+            await ctx.send("❌ Dùng `/lockdown action:on` hoặc `/lockdown action:off`.")
+            return
 
         if tt_lower in ("on", "enable", "bat", "bật"):
             count = await self.anti_raid.enable_lockdown(guild, reason=action_reason)
@@ -477,7 +509,7 @@ class ServerDefenseCog(commands.Cog):
                     f"Toàn bộ quyền gửi tin nhắn của `@everyone` đã bị **tạm khóa** trên **{count}** kênh chat.\n\n"
                     f"👤 **Người điều hành:** {ctx.author.mention}\n"
                     f"📝 **Lý do:** `{action_reason}`\n\n"
-                    f"💡 *Khi tình hình an toàn, dùng `!lockdown off` để mở lại.*"
+                    f"💡 *Khi tình hình an toàn, dùng `/lockdown action:off` để mở lại.*"
                 ),
                 color=0xEF4444,
                 timestamp=datetime.now(timezone.utc),

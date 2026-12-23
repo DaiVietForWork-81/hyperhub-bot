@@ -15,22 +15,14 @@ class BanScheduler:
     def __init__(self, bot: discord.Client, moderation: ModerationRepository):
         self.bot = bot
         self.moderation = moderation
-        self._tasks: list[asyncio.Task] = []
+        self._tasks: set[asyncio.Task] = set()
 
     async def start(self) -> None:
         await self.bot.wait_until_ready()
 
         rows = await self.moderation.get_scheduled_unbans()
-        now = datetime.now(timezone.utc)
-
         for row in rows:
-            end_time = datetime.fromisoformat(row["end_time"])
-            if end_time <= now:
-                await self._unban(dict(row))
-            else:
-                delay = (end_time - now).total_seconds()
-                task = asyncio.create_task(self._schedule_unban(delay, dict(row)))
-                self._tasks.append(task)
+            await self.schedule_ban(dict(row))
 
         if rows:
             log.info(
@@ -43,15 +35,24 @@ class BanScheduler:
         now = datetime.now(timezone.utc)
         delay = (end_time - now).total_seconds()
 
-        if delay > 0:
-            task = asyncio.create_task(self._schedule_unban(delay, ban_data))
-            self._tasks.append(task)
+        task = asyncio.create_task(self._schedule_unban(max(0, delay), ban_data))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
 
     async def _schedule_unban(self, delay: float, ban_data: dict) -> None:
         await asyncio.sleep(delay)
-        await self._unban(ban_data)
+        retry_delay = 30
+        while await self.moderation.get_scheduled_unban(ban_data["id"]):
+            await self._unban(ban_data)
+            if not await self.moderation.get_scheduled_unban(ban_data["id"]):
+                return
+            await asyncio.sleep(retry_delay)
+            retry_delay = min(retry_delay * 2, 300)
 
     async def _unban(self, ban_data: dict) -> None:
+        # Manual unban or a newer ban invalidates the old timer, including after restart.
+        if not await self.moderation.get_scheduled_unban(ban_data["id"]):
+            return
         guild = self.bot.get_guild(int(ban_data["guild_id"]))
 
         if guild:
@@ -66,16 +67,21 @@ class BanScheduler:
                 log.info("User %s already unbanned", ban_data["target_id"])
             except discord.Forbidden as exc:
                 log.error("Missing permission to unban %s: %s", ban_data["target_id"], exc)
+                return
             except Exception:
                 log.exception("Failed to auto-unban %s", ban_data["target_id"])
+                return
         else:
             log.warning(
-                "Guild %s not found, removing unban schedule", ban_data["guild_id"]
+                "Guild %s not found, keeping unban schedule", ban_data["guild_id"]
             )
+            return
 
         await self.moderation.remove_scheduled_unban(ban_data["id"])
 
     async def cancel_all(self) -> None:
-        for task in self._tasks:
+        tasks = tuple(self._tasks)
+        for task in tasks:
             task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         self._tasks.clear()
