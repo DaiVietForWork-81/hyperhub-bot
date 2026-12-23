@@ -2686,36 +2686,10 @@ class BotAPIBridge:
                     if avatar_hash
                     else (form_uploader_avatar or f"https://cdn.discordapp.com/embed/avatars/{int(user_data.get('discriminator', 0)) % 5}.png")
                 )
-            elif form_uploader_id > 0 or form_uploader_name:
-                uploader_id = form_uploader_id
-                uploader_name = form_uploader_name or f"Discord User #{uploader_id}"
-                u_avatar = form_uploader_avatar
-                # Nếu có uploader_id, tra thêm từ Guild hoặc Discord API để lấy tên & avatar chuẩn nhất
-                if uploader_id > 0:
-                    guild = self.bot.get_guild(DISCORD_GUILD_ID) or (self.bot.guilds[0] if self.bot.guilds else None)
-                    member = guild.get_member(uploader_id) if guild else None
-                    if not member and guild:
-                        try:
-                            member = await guild.fetch_member(uploader_id)
-                        except Exception:
-                            member = None
-                    if member:
-                        uploader_name = member.display_name or member.global_name or member.name or uploader_name
-                        if member.display_avatar:
-                            u_avatar = member.display_avatar.url
-                    elif not u_avatar:
-                        try:
-                            d_user = await self.bot.fetch_user(uploader_id)
-                            if d_user:
-                                uploader_name = d_user.global_name or d_user.name or uploader_name
-                                if d_user.display_avatar:
-                                    u_avatar = d_user.display_avatar.url
-                        except Exception:
-                            pass
             else:
                 return web.json_response({
                     "error": "Yêu cầu liên kết tài khoản Discord",
-                    "message": "Bạn chỉ cần liên kết tài khoản Discord (qua Username/ID hoặc OAuth2, không cần xác minh email) để nộp đề thi và nhận vinh danh Credit.",
+                    "message": "Vui lòng đăng nhập Discord OAuth2 hợp lệ để nộp đề thi.",
                 }, status=401)
 
             if uploader_id > 0:
@@ -3301,14 +3275,10 @@ class BotAPIBridge:
                     if avatar_hash
                     else (body_uavatar or f"https://cdn.discordapp.com/embed/avatars/{int(user_data.get('discriminator', 0)) % 5}.png")
                 )
-            elif body_uid > 0 or body_uname:
-                uploader_id = body_uid
-                uploader_name = body_uname or f"Discord User #{uploader_id}"
-                u_avatar = body_uavatar
             else:
                 return web.json_response({
                     "error": "Yêu cầu liên kết tài khoản Discord",
-                    "message": "Bạn chỉ cần liên kết tài khoản Discord (qua Username/ID hoặc OAuth2, không cần xác minh email) để nạp đề từ Google Drive và ghi nhận Credit."
+                    "message": "Vui lòng đăng nhập Discord OAuth2 hợp lệ để nạp đề từ Google Drive."
                 }, status=401)
 
             if uploader_id > 0:
@@ -6608,7 +6578,7 @@ class BotAPIBridge:
         if not token:
             return None
         user = await self._verify_discord_bearer_token(token)
-        if not user or user.get("verified") is False:
+        if not user or user.get("verified") is not True:
             return None
         return str(user.get("id") or "").strip() or None
 

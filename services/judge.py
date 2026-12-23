@@ -1059,7 +1059,7 @@ class JudgeService:
                 infra_embed = discord.Embed(
                     title="🛠️ Hệ thống chấm bài tạm gián đoạn",
                     description=(
-                        f"Sandbox cách ly hiện không khả dụng khi biên dịch bài cho **{problem.title}**.\n"
+                        f"Sandbox cách ly hiện không khả dụng khi biên dịch bài cho **{problem.name}**.\n"
                         "• Không trừ điểm Rating / Phong độ.\n"
                         "• Không ghi nhận cooldown. Vui lòng thử lại sau."
                     ),
@@ -1187,7 +1187,7 @@ class JudgeService:
                     infra_embed = discord.Embed(
                         title="🛠️ Hệ thống chấm bài tạm gián đoạn",
                         description=(
-                            f"Sandbox cách ly gặp lỗi hạ tầng ở Test mẫu #{test.id} của **{problem.title}**.\n"
+                            f"Sandbox cách ly gặp lỗi hạ tầng ở Test mẫu #{test.id} của **{problem.name}**.\n"
                             "• Không trừ điểm Rating / Phong độ.\n"
                             "• Không ghi nhận cooldown. Vui lòng thử lại sau."
                         ),
@@ -1286,7 +1286,7 @@ class JudgeService:
                         infra_embed = discord.Embed(
                             title="🛠️ Hệ thống chấm bài tạm gián đoạn",
                             description=(
-                                f"Sandbox cách ly gặp lỗi hạ tầng tại {t_test.description} của **{problem.title}**.\n"
+                                f"Sandbox cách ly gặp lỗi hạ tầng tại {t_test.description} của **{problem.name}**.\n"
                                 "• Không trừ điểm Rating / Phong độ.\n"
                                 "• Không ghi nhận cooldown. Vui lòng thử lại sau."
                             ),

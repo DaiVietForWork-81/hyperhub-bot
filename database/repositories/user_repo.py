@@ -335,7 +335,8 @@ class UserRepository:
             await self.session.commit()
 
         user = await self.get_by_id(discord_id)
-        assert user is not None
+        if user is None:
+            return None
         if not new_rank:
             from services.rank import get_rank_by_rating
             computed_rank = get_rank_by_rating(user.ranked_rating)

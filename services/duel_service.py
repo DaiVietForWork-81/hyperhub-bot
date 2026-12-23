@@ -992,6 +992,20 @@ class DuelSession:
                 )
             except Exception:
                 pass
+            try:
+                async with async_session_factory() as session:
+                    res = await session.execute(select(DuelMatch).where(DuelMatch.match_code == self.match_code))
+                    match_rec = res.scalar_one_or_none()
+                    if match_rec and match_rec.status != "FINISHED":
+                        match_rec.status = "CANCELLED"
+                        match_rec.finished_at = datetime.datetime.now(datetime.timezone.utc)
+                        await session.commit()
+            except Exception:
+                logger.warning("Không đánh dấu CANCELLED cho match #%s sau INFRA.", self.match_code)
+            try:
+                await self._restore_contestant_categories()
+            except Exception:
+                pass
             return
 
         percentage = (passed_tests / total_tests) * 100 if total_tests > 0 else 0.0
