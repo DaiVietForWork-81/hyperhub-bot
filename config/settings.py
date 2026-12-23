@@ -68,7 +68,7 @@ if HAS_PYDANTIC:
             description="Thư mục phân loại tài liệu (Classification Category)",
         )
         DOC_SEARCH_CHANNEL_ID: int = Field(
-            default=1567532842617937931,
+            default=1553678782101979186,
             description="Kênh tra cứu kho tài liệu học tập & đề thi",
         )
         DUEL_LOG_CHANNEL_ID: int = Field(
@@ -346,6 +346,10 @@ if HAS_PYDANTIC:
         CONFLICT_MUTE_DURATION_MINUTES: int = Field(
             default=5,
             description="Thời gian timeout mặc định khi phát hiện gây gổ (phút)",
+        )
+        CONFLICT_LOG_CHANNEL_ID: int = Field(
+            default=0,
+            description="Kênh log kín cho Staff khi phát hiện xung đột (0 = dùng DUEL_LOG_CHANNEL_ID)",
         )
         ANTI_RAID_ENABLED: bool = Field(
             default=True,
@@ -810,7 +814,7 @@ else:
                 os.environ.get("AI_SUSPICION_THRESHOLD", "65") or "65"
             )
             self.AI_MODEL = os.environ.get(
-                "AI_MODEL", os.environ.get("OLLAMA_MODEL", "Qwen3-4B-Instruct-2507")
+                "AI_MODEL", os.environ.get("OLLAMA_MODEL", "qwen3.5:4b")
             )
             self.OLLAMA_BASE_URL = os.environ.get(
                 "OLLAMA_BASE_URL", "http://localhost:11434"
@@ -840,6 +844,7 @@ else:
             self.BACKUP_AUTO_INTERVAL_HOURS = int(os.environ.get("BACKUP_AUTO_INTERVAL_HOURS", "6") or "6")
             self.JOIN_FLOOD_THRESHOLD = int(os.environ.get("JOIN_FLOOD_THRESHOLD", "5") or "5")
             self.MESSAGE_FLOOD_THRESHOLD = int(os.environ.get("MESSAGE_FLOOD_THRESHOLD", "5") or "5")
+            self.CONFLICT_LOG_CHANNEL_ID = int(os.environ.get("CONFLICT_LOG_CHANNEL_ID", "0") or "0")
             self.LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO")
 
         def _load_env_file(self):

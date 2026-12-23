@@ -1,0 +1,15 @@
+.env*
+.venv/
+*.db
+*.db-wal
+*.db-shm
+bin/
+backups/
+logs/
+duel_transcripts/
+storage/
+archived/
+scratch/
+.git/
+__pycache__/
+.pytest_cache/

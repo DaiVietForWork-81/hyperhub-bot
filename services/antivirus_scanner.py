@@ -33,10 +33,40 @@ from pathlib import Path
 from typing import Any
 
 import aiohttp
+from yarl import URL
 
 from config.settings import settings
 
 log = logging.getLogger("AntivirusScanner")
+
+
+def _is_public_probe_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.scope_id or ip.is_site_local:
+            return False
+        ip = ip.ipv4_mapped or ip
+    return ip.is_global and not ip.is_multicast and not ip.is_reserved
+
+
+class _BlockedProbeTarget(ValueError):
+    pass
+
+
+class _PublicProbeConnector(aiohttp.TCPConnector):
+    async def _resolve_host(self, host, port, *args, **kwargs):
+        allowed, reason = AntivirusScanner.check_hostname_ssrf(host)
+        if not allowed:
+            raise _BlockedProbeTarget(reason)
+        addresses = await super()._resolve_host(host, port, *args, **kwargs)
+        try:
+            if addresses and all(
+                _is_public_probe_ip(ipaddress.ip_address(result["host"]))
+                for result in addresses
+            ):
+                return addresses
+        except ValueError:
+            pass
+        raise _BlockedProbeTarget("DNS did not resolve exclusively to public addresses.")
 
 
 class ThreatLevel(str, enum.Enum):
@@ -137,7 +167,7 @@ class AntivirusScanner:
         if not hostname:
             return False, "Địa chỉ Host rỗng"
 
-        host_lower = hostname.lower()
+        host_lower = hostname.lower().rstrip(".")
         if host_lower in ("localhost", "127.0.0.1", "0.0.0.0", "::1", "local"):
             return False, "Chặn truy cập localhost / loopback"
 
@@ -146,14 +176,7 @@ class AntivirusScanner:
 
         try:
             ip = ipaddress.ip_address(host_lower)
-            if (
-                ip.is_private
-                or ip.is_loopback
-                or ip.is_link_local
-                or ip.is_multicast
-                or ip.is_reserved
-                or ip.is_unspecified
-            ):
+            if not _is_public_probe_ip(ip):
                 return False, f"Chặn truy cập địa chỉ IP nội bộ / private ({ip})"
         except ValueError:
             pass
@@ -329,7 +352,7 @@ class AntivirusScanner:
                 )
 
         # Kiểm tra Blacklist IP Logger & Malicious Domains
-        host_lower = hostname.lower()
+        host_lower = hostname.lower().rstrip(".")
         for bad_domain in cls.MALICIOUS_DOMAINS:
             if host_lower == bad_domain or host_lower.endswith("." + bad_domain):
                 return ThreatScanResult(
@@ -399,41 +422,41 @@ class AntivirusScanner:
             try:
                 probe_timeout = aiohttp.ClientTimeout(total=4)
                 headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
-                async with aiohttp.ClientSession(timeout=probe_timeout) as session:
-                    async with session.head(url, headers=headers, allow_redirects=False) as head_resp:
-                        # Validate redirect thủ công (tối đa 2 hop, mỗi hop phải pass SSRF)
-                        redirect_hops = 0
-                        current_resp = head_resp
-                        while current_resp.status in (301, 302, 303, 307, 308) and redirect_hops < 2:
-                            loc = current_resp.headers.get("Location", "")
-                            if not loc:
+                target = URL(url)
+                content_disp = ""
+                async with aiohttp.ClientSession(
+                    timeout=probe_timeout, connector=_PublicProbeConnector()
+                ) as session:
+                    for hop in range(3):
+                        if target.scheme not in ("http", "https") or target.user is not None:
+                            raise _BlockedProbeTarget("Invalid probe URL scheme or credentials.")
+                        async with session.head(target, headers=headers, allow_redirects=False) as resp:
+                            content_disp = resp.headers.get("Content-Disposition", "").lower()
+                            loc = resp.headers.get("Location")
+                            if resp.status not in (301, 302, 303, 307, 308) or not loc:
                                 break
-                            next_url = urllib.parse.urljoin(url, loc)
-                            next_host = urllib.parse.urlparse(next_url).hostname or ""
-                            ok, _ = cls.check_hostname_ssrf(next_host)
-                            if not ok:
-                                risk_score = 100
-                                indicators.append("SSRF_REDIRECT_BLOCKED")
-                                details.append(f"Chặn redirect tới host nội bộ: {next_host}")
-                                break
-                            redirect_hops += 1
-                            break  # chỉ kiểm tra hop đầu, không follow sâu để tránh SSRF dây chuyền
-                        content_disp = current_resp.headers.get("Content-Disposition", "").lower()
-                        for ext in cls.DANGEROUS_EXTENSIONS:
-                            if ext in content_disp or f"filename*{ext}" in content_disp:
-                                risk_score = 100
-                                indicators.append("DISGUISED_HEADER_EXECUTABLE")
-                                return ThreatScanResult(
-                                    is_safe=False,
-                                    level=ThreatLevel.MALICIOUS,
-                                    threat_name="Tệp Thực Thi Ẩn Trong Header",
-                                    summary=f"Máy chủ đích phản hồi tệp tải về có đuôi thực thi nguy hiểm ({ext}).",
-                                    risk_score=100,
-                                    details=[f"Header tải về trỏ tới tệp thực thi: {content_disp}"],
-                                    indicators=indicators,
-                                    url=url,
-                                    scan_time_ms=(time.time() - t0) * 1000,
-                                )
+                            if hop == 2:
+                                raise _BlockedProbeTarget("Too many redirects.")
+                            target = resp.url.join(URL(loc))
+
+                for ext in cls.DANGEROUS_EXTENSIONS:
+                    if ext in content_disp or f"filename*{ext}" in content_disp:
+                        indicators.append("DISGUISED_HEADER_EXECUTABLE")
+                        return ThreatScanResult(
+                            is_safe=False,
+                            level=ThreatLevel.MALICIOUS,
+                            threat_name="Tệp Thực Thi Ẩn Trong Header",
+                            summary=f"Máy chủ đích phản hồi tệp tải về có đuôi thực thi nguy hiểm ({ext}).",
+                            risk_score=100,
+                            details=[f"Header tải về trỏ tới tệp thực thi: {content_disp}"],
+                            indicators=indicators,
+                            url=url,
+                            scan_time_ms=(time.time() - t0) * 1000,
+                        )
+            except _BlockedProbeTarget as exc:
+                risk_score = 100
+                indicators.append("SSRF_PROBE_BLOCKED")
+                details.append(str(exc))
             except Exception as pe:
                 log.debug("URL probe error/timeout: %s", pe)
 

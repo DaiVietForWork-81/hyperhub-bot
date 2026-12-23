@@ -20,18 +20,23 @@ Trả về DUY NHẤT JSON theo cấu trúc:
 Chỉ trả về JSON.
 """
 
-payload = {
-    'model': 'qwen2.5:3b',
-    'prompt': draft_prompt,
-    'stream': False,
-    'options': {'temperature': 0.3, 'num_gpu': 0, 'num_thread': 4, 'num_ctx': 2048}
-}
+def main() -> None:
+    payload = {
+        'model': 'qwen2.5:3b',
+        'prompt': draft_prompt,
+        'stream': False,
+        'options': {'temperature': 0.3, 'num_gpu': 0, 'num_thread': 4, 'num_ctx': 2048}
+    }
 
-t0 = time.time()
-req = urllib.request.Request('http://127.0.0.1:11434/api/generate', data=json.dumps(payload).encode('utf-8'), headers={'Content-Type': 'application/json'})
-with urllib.request.urlopen(req, timeout=300) as res:
-    data = json.loads(res.read().decode())
-    print(f'Done in {time.time()-t0:.1f}s')
-    resp = data.get('response', '')
-    print('Length:', len(resp))
-    print(resp[:400])
+    t0 = time.time()
+    req = urllib.request.Request('http://127.0.0.1:11434/api/generate', data=json.dumps(payload).encode('utf-8'), headers={'Content-Type': 'application/json'})
+    with urllib.request.urlopen(req, timeout=300) as res:
+        data = json.loads(res.read().decode())
+        print(f'Done in {time.time()-t0:.1f}s')
+        resp = data.get('response', '')
+        print('Length:', len(resp))
+        print(resp[:400])
+
+
+if __name__ == "__main__":
+    main()

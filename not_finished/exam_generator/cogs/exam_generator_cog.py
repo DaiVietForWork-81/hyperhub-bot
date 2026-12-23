@@ -43,6 +43,7 @@ except ImportError:
     from services.exam_generator_service import exam_generator_service
     from services.exam_shuffler import exam_shuffler
     from services.user_token_service import user_token_service
+from config.settings import settings
 from utils.logger import get_logger
 
 logger = get_logger("ExamGeneratorCog")

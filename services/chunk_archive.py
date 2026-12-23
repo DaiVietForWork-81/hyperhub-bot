@@ -41,6 +41,10 @@ def is_archive_channel_private(channel) -> bool:
     for role in guild.roles:
         if channel.permissions_for(role).view_channel and role.id not in CHUNK_ADMIN_ROLE_IDS and not role.permissions.administrator:
             return False
+    allowed_ids = CHUNK_ADMIN_ROLE_IDS | {getattr(guild.me, "id", None)}
+    for target, overwrite in channel.overwrites.items():
+        if overwrite.view_channel is True and target.id not in allowed_ids:
+            return False
     for target, overwrite in channel.overwrites.items():
         if not isinstance(target, (discord.Role, discord.Member)) and overwrite.view_channel is True:
             return False
@@ -50,12 +54,29 @@ def is_archive_channel_private(channel) -> bool:
     return True
 
 
+async def _fetch_private_archive_channel(bot, channel_id: int) -> Optional[discord.TextChannel]:
+    try:
+        channel = await bot.fetch_channel(channel_id)
+        if (
+            isinstance(channel, discord.TextChannel)
+            and channel.overwrites_for(channel.guild.default_role).view_channel is False
+            and is_archive_channel_private(channel)
+        ):
+            return channel
+    except Exception:
+        log.warning("Could not verify archive channel ACL: %s", channel_id)
+    return None
+
+
 async def lock_archive_channel(bot, channel) -> dict[str, Any]:
     """Khóa kênh archive: @everyone không thấy; chỉ bot và role quản trị."""
-    if channel is None or not isinstance(channel, discord.TextChannel):
+    if channel is None:
         return {"success": False, "error": "Kênh archive không hợp lệ."}
-    guild = channel.guild
     try:
+        channel = await bot.fetch_channel(channel.id)
+        if not isinstance(channel, discord.TextChannel):
+            return {"success": False, "error": "Kênh archive không hợp lệ."}
+        guild = channel.guild
         # 1. Chặn @everyone xem kênh
         await channel.set_permissions(
             guild.default_role,
@@ -107,7 +128,8 @@ async def lock_archive_channel(bot, channel) -> dict[str, Any]:
             except Exception as e:
                 log.debug(f"Không set quyền bot: {e}")
         log.info(f"Đã khóa kênh #{channel.name}: @everyone ẩn, mở cho {opened}")
-        return {"success": is_archive_channel_private(channel), "channel_id": str(channel.id), "opened_roles": opened}
+        verified = await _fetch_private_archive_channel(bot, channel.id)
+        return {"success": verified is not None, "channel_id": str(channel.id), "opened_roles": opened}
     except Exception as e:
         log.error(f"Lỗi khóa kênh archive: {e}")
         return {"success": False, "error": str(e)[:200]}
@@ -136,8 +158,8 @@ async def get_or_create_archive_channel(bot) -> Optional[discord.TextChannel]:
             except Exception:
                 ch = None
         if isinstance(ch, discord.TextChannel):
-            await lock_archive_channel(bot, ch)
-            return ch
+            if (await lock_archive_channel(bot, ch)).get("success"):
+                return ch
 
     category_id = getattr(settings, "DOC_CATEGORY_ID", 1534147951797080174)
     category = bot.get_channel(category_id)
@@ -154,32 +176,42 @@ async def get_or_create_archive_channel(bot) -> Optional[discord.TextChannel]:
                 found = ch
                 break
         if found:
-            await lock_archive_channel(bot, found)
-            return found
+            if (await lock_archive_channel(bot, found)).get("success"):
+                return found
+            return None
+        guild = category.guild
+        if guild.me is None:
+            return None
+        overwrites = {
+            guild.default_role: discord.PermissionOverwrite(
+                view_channel=False, send_messages=False, read_message_history=False
+            ),
+            guild.me: discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, read_message_history=True,
+                attach_files=True, embed_links=True,
+            ),
+        }
+        for role in guild.roles:
+            if role.id in CHUNK_ADMIN_ROLE_IDS:
+                overwrites[role] = discord.PermissionOverwrite(
+                    view_channel=True, read_message_history=True, send_messages=False
+                )
         try:
             created = await category.create_text_channel(
                 name="📦・file-chunks",
                 topic="Kho lưu trữ các phần file đề thi chẻ nhỏ (tự động, không chat ở đây).",
                 reason="Chunk archive for large exam files",
+                overwrites=overwrites,
             )
             log.info(f"Đã tạo kênh archive chunks: #{created.name} ({created.id})")
-            await lock_archive_channel(bot, created)
-            return created
+            return await _fetch_private_archive_channel(bot, created.id)
         except Exception as e:
             log.warning(f"Không thể tạo kênh file-chunks: {e}")
 
-    # Fallback: kênh database
+    # Fallback: kênh database (chỉ dùng nếu xác minh được ACL riêng tư)
     fallback_id = getattr(settings, "DATABASE_ARCHIVE_CHANNEL_ID", 0)
     if fallback_id:
-        ch = bot.get_channel(fallback_id)
-        if isinstance(ch, discord.TextChannel):
-            return ch
-        try:
-            ch = await bot.fetch_channel(fallback_id)
-            if isinstance(ch, discord.TextChannel):
-                return ch
-        except Exception:
-            pass
+        return await _fetch_private_archive_channel(bot, int(fallback_id))
     return None
 
 
@@ -230,6 +262,9 @@ async def archive_document(bot, db, doc_id: int, delete_local: bool = True) -> d
     uploaded = []
     try:
         for idx, part in enumerate(parts, start=1):
+            channel = await _fetch_private_archive_channel(bot, channel.id)
+            if channel is None:
+                return {"success": False, "error": "Archive channel ACL verification failed.", "uploaded_parts": len(uploaded)}
             part_name = f"{doc_id:05d}.part{idx:02d}of{len(parts):02d}.bin"
             msg = await channel.send(
                 content=f"📦 `#{doc_id}` `{file_name}` — phần `{idx}/{len(parts)}`",

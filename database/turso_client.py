@@ -15,6 +15,28 @@ from config.settings import settings
 logger = logging.getLogger("TursoClient")
 
 
+class TursoStatementError(RuntimeError):
+    """A libSQL pipeline request returned a statement error."""
+
+    def __init__(self, message: str, code: Optional[str] = None) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def _pipeline_result(data: Dict[str, Any]) -> Dict[str, Any]:
+    results = data.get("results", [])
+    for item in results:
+        if item.get("type") == "error":
+            error = item.get("error") or {}
+            raise TursoStatementError(
+                error.get("message", "Turso pipeline request failed"),
+                error.get("code"),
+            )
+    if not results:
+        raise TursoStatementError("Turso pipeline returned no results")
+    return results[0].get("response", {}).get("result", {})
+
+
 class TursoClient:
     """Client kết nối tới Turso libSQL Database qua HTTP v2 pipeline."""
 
@@ -101,10 +123,12 @@ class TursoClient:
                     logger.warning("Turso execute failed (%s): %s", resp.status, text[:200])
                     return 0, None
                 data = await resp.json()
-                res = data.get("results", [{}])[0].get("response", {}).get("result", {})
+                res = _pipeline_result(data)
                 affected = res.get("affected_row_count", 0)
                 last_id = res.get("last_insert_rowid")
                 return affected, int(last_id) if last_id is not None else None
+        except TursoStatementError:
+            raise
         except Exception as e:
             logger.debug("Lỗi kết nối Turso execute: %s", e)
             return 0, None
@@ -136,7 +160,7 @@ class TursoClient:
                 if resp.status != 200:
                     return []
                 data = await resp.json()
-                res = data.get("results", [{}])[0].get("response", {}).get("result", {})
+                res = _pipeline_result(data)
                 cols = [c.get("name") for c in res.get("cols", [])]
                 rows_data = res.get("rows", [])
                 output = []
@@ -156,6 +180,8 @@ class TursoClient:
                             row_dict[col_name] = val
                     output.append(row_dict)
                 return output
+        except TursoStatementError:
+            raise
         except Exception as e:
             logger.debug("Lỗi kết nối Turso fetchall: %s", e)
             return []

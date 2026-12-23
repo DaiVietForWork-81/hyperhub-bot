@@ -19,7 +19,6 @@ classifiers = [
 
 [tool.maturin]
 features = ["pyo3/extension-module"]
-companied = false
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

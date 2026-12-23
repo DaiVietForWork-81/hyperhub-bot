@@ -157,7 +157,21 @@ class BotAPIBridge:
         import hmac
         return hmac.compare_digest(token, configured)
 
-    async def _verify_admin_access(self, request: web.Request) -> dict | None:
+    async def _verified_discord_user(self, request: web.Request) -> dict | None:
+        header = request.headers.get("Authorization", "")
+        token = header[7:].strip() if header.startswith("Bearer ") else ""
+        if not token or self._is_valid_bot_api_secret(token):
+            return None
+        user = await self._verify_discord_bearer_token(token)
+        if not user or user.get("verified") is not True:
+            return None
+        user_id = str(user.get("id") or "")
+        return user if re.fullmatch(r"[1-9][0-9]{0,19}", user_id) else None
+
+    async def handle_account_logout(self, request: web.Request) -> web.Response:
+        return web.json_response({"ok": True})
+
+    async def _verify_admin_access(self, request: web.Request, *, require_full_control: bool = True) -> dict | None:
         """Xác thực quyền Quản trị viên (4 role Admin, Bot Owner, Guild Owner/Administrator).
         Điều kiện bắt buộc với token Discord OAuth2:
         1. Token hợp lệ (Discord /users/@me)
@@ -190,7 +204,7 @@ class BotAPIBridge:
 
         user_id = 0
         if user_data:
-            if not user_data.get("verified", True):
+            if user_data.get("verified") is not True:
                 logger.warning(f"Từ chối admin: tài khoản {user_data.get('id')} chưa xác minh email")
                 return None
             user_id = int(user_data.get("id", 0))
@@ -252,6 +266,9 @@ class BotAPIBridge:
             else:
                 rname = member.top_role.name if getattr(member, "top_role", None) else "🛡️ Moderator"
                 tier = "moderator"
+            full_control = tier != "moderator"
+            if require_full_control and not full_control:
+                return None
             return {
                 "is_admin": True,
                 "user_id": str(user_id),
@@ -260,14 +277,14 @@ class BotAPIBridge:
                 "avatar_url": member.display_avatar.url if getattr(member, "display_avatar", None) else "",
                 "role_name": rname,
                 "tier": tier,
-                "full_control": True,
+                "full_control": full_control,
                 "permissions": {
-                    "manage_roles": True,
-                    "manage_members": True,
-                    "manage_documents": True,
-                    "manage_channels": True,
-                    "manage_system": True,
-                    "view_logs": True,
+                    "manage_roles": full_control,
+                    "manage_members": full_control,
+                    "manage_documents": full_control,
+                    "manage_channels": full_control,
+                    "manage_system": full_control,
+                    "view_logs": full_control,
                 },
             }
 
@@ -390,7 +407,7 @@ class BotAPIBridge:
         if request.method in ("POST", "DELETE", "PATCH", "PUT"):
             # Endpoint tự xác thực Bearer OAuth / OTP / admin bên trong handler
             if (
-                request.path in ("/api/documents/upload", "/api/documents/sync_pending", "/api/documents/import_gdrive", "/api/notify", "/api/account/link", "/api/account/verify-member", "/api/account/verify-code", "/api/study/checkin", "/api/webhook/handshake", "/api/courses/progress", "/api/courses/enroll")
+                request.path in ("/api/documents/upload", "/api/documents/sync_pending", "/api/documents/import_gdrive", "/api/notify", "/api/account/link", "/api/account/verify-member", "/api/account/verify-code", "/api/account/logout", "/api/study/checkin", "/api/webhook/handshake", "/api/courses/progress", "/api/courses/enroll")
                 or request.path.startswith("/api/study/")
                 or request.path.startswith("/api/forum/")
                 or request.path.startswith("/api/admin/")
@@ -423,6 +440,7 @@ class BotAPIBridge:
         self.app.router.add_post("/api/account/link", self.handle_account_link)
         self.app.router.add_post("/api/account/verify-member", self.handle_verify_member)
         self.app.router.add_post("/api/account/verify-code", self.handle_verify_code)
+        self.app.router.add_post("/api/account/logout", self.handle_account_logout)
         self.app.router.add_get("/api/account/me", self.handle_account_me)
         self.app.router.add_get("/api/skills", self.handle_get_skills)
         # Endpoints Diễn Đàn Orbit (Đồng bộ 2 chiều Web <-> Discord #💡・diễn-đàn)
@@ -2175,30 +2193,18 @@ class BotAPIBridge:
         except Exception:
             body = {}
 
-        # Xác thực qua Bearer token hoặc thông tin user từ client
-        auth_header = request.headers.get("Authorization", "")
-        token = auth_header[7:].strip() if auth_header.startswith("Bearer ") else ""
-        verified_user = None
-        if token and not self._is_valid_bot_api_secret(token):
-            verified_user = await self._verify_discord_bearer_token(token)
-
-        discord_id = 0
-        if verified_user:
-            try:
-                discord_id = int(verified_user.get("id", 0))
-            except (ValueError, TypeError):
-                discord_id = 0
-        if not discord_id and body.get("discord_id"):
-            try:
-                discord_id = int(body.get("discord_id"))
-            except (ValueError, TypeError):
-                discord_id = 0
-
-        if not discord_id:
+        verified_user = await self._verified_discord_user(request)
+        if verified_user is None:
             return web.json_response({"error": "Vui lòng liên kết tài khoản Discord để đồng bộ Chuỗi Ngày Học."}, status=401)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "Invalid JSON object"}, status=400)
+        discord_id = int(verified_user["id"])
 
         action = str(body.get("action", "daily_checkin")).strip().lower()
-        minutes_added = max(0, min(int(body.get("minutes", 0) or 0), 240))
+        try:
+            minutes_added = max(0, min(int(body.get("minutes", 0) or 0), 240))
+        except (TypeError, ValueError, OverflowError):
+            return web.json_response({"error": "Invalid minutes"}, status=400)
         username = (verified_user.get("username") if verified_user else None) or str(body.get("username", "")).strip()
         display_name = (
             (verified_user.get("global_name") if verified_user else None)
@@ -5623,6 +5629,8 @@ class BotAPIBridge:
 
     async def handle_sync_pending_documents(self, request: web.Request) -> web.Response:
         """POST /api/documents/sync_pending: Đồng bộ tức thì các đề thi pending_bot từ Turso sang Discord & SQLite."""
+        if not await self._verify_admin_access(request):
+            return web.json_response({"error": "Forbidden"}, status=403)
         synced_pending = 0
         batch_updated = 0
         try:
@@ -6107,15 +6115,23 @@ class BotAPIBridge:
 
     async def handle_verify_code(self, request: web.Request) -> web.Response:
         """POST /api/account/verify-code: Xác thực mã OTP 6 số (hiệu lực 5 phút) lấy từ kênh #🔐・verify."""
+        user = await self._verified_discord_user(request)
+        if user is None:
+            return web.json_response({"error": "Verified Discord session required"}, status=401)
         try:
             body = await request.json()
         except Exception:
             body = {}
+        if not isinstance(body, dict):
+            return web.json_response({"error": "Invalid JSON object"}, status=400)
 
-        discord_id = str(body.get("discord_id") or "").strip()
+        discord_id = str(user["id"])
+        req_discord_id = str(body.get("discord_id") or "").strip()
+        if req_discord_id and req_discord_id != discord_id:
+            return web.json_response({"error": "Discord account mismatch"}, status=403)
         clean_code = str(body.get("code") or "").strip().replace(" ", "")
 
-        if not discord_id or not clean_code:
+        if not re.fullmatch(r"[0-9]{6}", clean_code):
             return web.json_response(
                 {
                     "error": "Missing parameters",
@@ -6124,94 +6140,36 @@ class BotAPIBridge:
                 status=400,
             )
 
-        row_code = None
-        row_expires = 0
-        row_username = ""
-        row_display = ""
-        row_avatar = ""
+        from database.turso_client import turso_db
 
-        # 1. Ưu tiên kiểm tra trên Turso Cloud trước (đồng bộ trực tiếp với Vercel)
+        sql = (
+            "DELETE FROM web_verify_codes "
+            "WHERE discord_id = ? AND code = ? AND expires_at >= ? "
+            "RETURNING username, display_name, avatar_url"
+        )
+        params = (discord_id, clean_code, int(time.time()))
         try:
-            from database.turso_client import turso_db
             if turso_db.is_configured:
-                t_rows = await turso_db.fetchall(
-                    "SELECT code, expires_at, username, display_name, avatar_url FROM web_verify_codes WHERE discord_id = ? LIMIT 1",
-                    discord_id,
-                )
-                if t_rows:
-                    tr = t_rows[0]
-                    row_code = str(tr.get("code") or "").strip()
-                    row_expires = int(tr.get("expires_at") or 0)
-                    row_username = str(tr.get("username") or "")
-                    row_display = str(tr.get("display_name") or "")
-                    row_avatar = str(tr.get("avatar_url") or "")
-        except Exception as e_turso:
-            logger.debug(f"Turso verify_code query error: {e_turso}")
-
-        # 2. Kiểm tra thêm trên SQLite local nếu bản ghi local mới hơn
-        try:
-            if hasattr(self.bot, "db") and self.bot.db:
-                row = await self.bot.db.fetchone(
-                    "SELECT code, expires_at, username, display_name, avatar_url FROM web_verify_codes WHERE discord_id = ? LIMIT 1",
-                    discord_id,
-                )
-                if row and int(row[1] or 0) > row_expires:
-                    row_code = str(row[0]).strip()
-                    row_expires = int(row[1] or 0)
-                    row_username = str(row[2] or "")
-                    row_display = str(row[3] or "")
-                    row_avatar = str(row[4] or "")
-        except Exception as e_sql:
-            logger.debug(f"SQLite verify_code query error: {e_sql}")
-
-        if not row_code:
-            return web.json_response(
-                {
-                    "error": "No active code",
-                    "message": "Bạn chưa lấy mã xác minh hoặc mã đã được sử dụng. Hãy vào kênh #🔐・verify trên Discord và bấm nút 'Lấy Mã Đăng Nhập Web (5 Phút) 🔑'!",
-                },
-                status=400,
-            )
-
-        now_sec = int(time.time())
-        if now_sec > row_expires:
-            try:
-                if hasattr(self.bot, "db") and self.bot.db:
-                    await self.bot.db.execute("DELETE FROM web_verify_codes WHERE discord_id = ?", discord_id)
-                from database.turso_client import turso_db
-                if turso_db.is_configured:
-                    await turso_db.execute("DELETE FROM web_verify_codes WHERE discord_id = ?", discord_id)
-            except Exception:
-                pass
-            return web.json_response(
-                {
-                    "error": "Code expired",
-                    "message": "Mã xác minh đã hết hạn (quá 5 phút). Vui lòng bấm nút lấy mã mới trong kênh #🔐・verify!",
-                },
-                status=400,
-            )
-
-        if row_code != clean_code:
-            return web.json_response(
-                {
-                    "error": "Invalid code",
-                    "message": "Mã xác minh không chính xác (hoặc đã bị hủy do bạn vừa ấn tạo mã mới). Vui lòng nhập mã 6 số mới nhất!",
-                },
-                status=400,
-            )
-
-        # Mã hợp lệ -> Xóa mã ngay sau khi sử dụng (One-Time Code)
-        try:
-            if hasattr(self.bot, "db") and self.bot.db:
-                await self.bot.db.execute("DELETE FROM web_verify_codes WHERE discord_id = ?", discord_id)
+                row = await turso_db.fetchone(sql, *params)
+            elif getattr(self.bot, "db", None):
+                conn = self.bot.db.connection
+                rows = await conn.execute_fetchall(sql, params)
+                await conn.commit()
+                row = rows[0] if rows else None
+            else:
+                return web.json_response({"error": "Verification storage unavailable"}, status=503)
         except Exception:
-            pass
-        try:
-            from database.turso_client import turso_db
-            if turso_db.is_configured:
-                await turso_db.execute("DELETE FROM web_verify_codes WHERE discord_id = ?", discord_id)
-        except Exception:
-            pass
+            logger.warning("Could not consume web verification code")
+            return web.json_response({"error": "Verification storage unavailable"}, status=503)
+
+        if row is None:
+            return web.json_response(
+                {"error": "No active code", "message": "Mã không hợp lệ hoặc đã hết hạn. Vui lòng lấy mã mới."},
+                status=400,
+            )
+        row_username = row["username"]
+        row_display = row["display_name"]
+        row_avatar = row["avatar_url"]
 
         return web.json_response(
             {
