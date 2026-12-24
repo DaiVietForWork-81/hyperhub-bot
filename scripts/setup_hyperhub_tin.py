@@ -23,7 +23,11 @@ import sys
 import time
 from pathlib import Path
 
-from scripts.setup_orbit_club import _get_token, api_req
+try:
+    from scripts.setup_orbit_club import _get_token, api_req
+except ModuleNotFoundError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from scripts.setup_orbit_club import _get_token, api_req
 
 
 RANKED_ROLES_SPEC = [
@@ -628,9 +632,14 @@ def setup_hyperhub_guild(guild_id: str) -> dict:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print("Cách dùng: python scripts/setup_hyperhub_tin.py <guild_id>")
-        sys.exit(1)
-    gid = sys.argv[1].strip()
-    res = setup_hyperhub_guild(gid)
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Setup HyperHub Tin guild (dry-run by default).")
+    parser.add_argument("guild_id", help="Target Discord guild ID")
+    parser.add_argument("--apply", action="store_true", help="Apply Discord role/channel mutations")
+    args = parser.parse_args()
+    if not args.apply:
+        print(f"[DRY-RUN] Would setup HyperHub Tin guild {args.guild_id}. Pass --apply to execute.")
+        sys.exit(0)
+    res = setup_hyperhub_guild(args.guild_id.strip())
     print(json.dumps(res, ensure_ascii=False, indent=2))

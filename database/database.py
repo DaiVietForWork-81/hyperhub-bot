@@ -65,22 +65,19 @@ async def init_db() -> None:
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         # Migrate SQLite columns if missing
+        from sqlalchemy import text
         try:
-            from sqlalchemy import text
-
             await conn.execute(
                 text("ALTER TABLE users ADD COLUMN max_rating INTEGER DEFAULT 0")
             )
-        except Exception:
-            pass
+        except Exception as mig_err:
+            logger.debug("Migration skip (users.max_rating): %s", mig_err)
         try:
-            from sqlalchemy import text
-
             await conn.execute(
                 text("ALTER TABLE users ADD COLUMN is_retired BOOLEAN DEFAULT 0")
             )
-        except Exception:
-            pass
+        except Exception as mig_err:
+            logger.debug("Migration skip (users.is_retired): %s", mig_err)
 
         # Ranked 1:1 columns migration
         for col, col_type, default_val in [
@@ -102,15 +99,13 @@ async def init_db() -> None:
             ("is_doomed", "BOOLEAN", "0"),
         ]:
             try:
-                from sqlalchemy import text
-
                 await conn.execute(
                     text(
                         f"ALTER TABLE users ADD COLUMN {col} {col_type} DEFAULT {default_val}"
                     )
                 )
-            except Exception:
-                pass
+            except Exception as mig_err:
+                logger.debug("Migration skip (users.%s): %s", col, mig_err)
 
     logger.info("Database tables initialized successfully.")
 

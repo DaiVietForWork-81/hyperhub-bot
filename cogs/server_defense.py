@@ -295,7 +295,7 @@ class ServerDefenseCog(commands.Cog):
             member = guild.get_member(attacker.id)
             if member:
                 # Ban ngay kẻ phá hoại
-                await member.ban(reason=f"[Anti-Nuke Defense] {reason}", delete_message_days=1)
+                await member.ban(reason=f"[Anti-Nuke Defense] {reason}", delete_message_seconds=86400)
                 await self.bot.moderation.remove_scheduled_unbans(guild.id, member.id)
                 log.info(f"Đã BAN kẻ phá hoại {attacker} thành công.")
         except Exception as e:

@@ -250,8 +250,8 @@ class CompetitiveProgrammingBot(commands.Bot):
             theme_color = await self.config.get_embed_color()
             if theme_color is not None:
                 embeds.set_theme_color(theme_color)
-            if getattr(settings, "LOGO_URL", ""):
-                embeds.set_logo_url(settings.LOGO_URL)
+            if getattr(settings, "LOGO_ID", ""):
+                embeds.set_logo_url(settings.LOGO_ID)
         except Exception as e:
             logger.warning(f"Lỗi khởi tạo Orbit Database: {e}")
 

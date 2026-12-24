@@ -312,7 +312,7 @@ class AntiRaidService:
                         continue
 
                     if action == "ban":
-                        await member.ban(reason=reason, delete_message_days=1)
+                        await member.ban(reason=reason, delete_message_seconds=86400)
                     else:
                         await member.kick(reason=reason)
                 else:

@@ -4190,7 +4190,7 @@ class BotAPIBridge:
 
         try:
             user_obj = discord.Object(id=target_id)
-            await guild.ban(user_obj, reason=reason, delete_message_days=delete_message_days)
+            await guild.ban(user_obj, reason=reason, delete_message_seconds=delete_message_days * 86400)
             await self.bot.moderation.remove_scheduled_unbans(guild.id, target_id)
             logger.info(f"Admin {admin_info.get('username')} đã BAN user {target_id}. Lý do: {reason}")
             return web.json_response({"success": True, "message": f"Đã cấm tài khoản ID {target_id} thành công!"})

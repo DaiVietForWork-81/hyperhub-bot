@@ -591,5 +591,14 @@ def setup_orbit_math_guild(guild_id: str = MATH_GUILD_ID) -> dict:
 
 
 if __name__ == "__main__":
-    res = setup_orbit_math_guild(MATH_GUILD_ID)
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Setup Orbit Toán guild (dry-run by default).")
+    parser.add_argument("--guild-id", default=MATH_GUILD_ID, help="Target Discord guild ID")
+    parser.add_argument("--apply", action="store_true", help="Apply Discord role/channel mutations")
+    args = parser.parse_args()
+    if not args.apply:
+        print(f"[DRY-RUN] Would setup Orbit Toán guild {args.guild_id}. Pass --apply to execute.")
+        raise SystemExit(0)
+    res = setup_orbit_math_guild(args.guild_id.strip())
     print(json.dumps(res, ensure_ascii=False, indent=2))
